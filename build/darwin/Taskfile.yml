@@ -26,7 +26,7 @@ tasks:
             ref: .SCAN
 
   build:native:
-    summary: 使用本机构建 macOS 程序
+    summary: 在 macOS 宿主上构建指定架构程序
     internal: true
     deps:
       - task: common:build:frontend
@@ -38,20 +38,22 @@ tasks:
           SCAN:
             ref: .SCAN
       - task: common:generate:icons
+    # 目标环境仅作用于最终编译：依赖中的 go run、protoc 和绑定生成器必须在宿主执行。
     cmds:
-      - go build {{.BUILD_FLAGS}} -o {{.OUTPUT}}
+      - >-
+        GOOS=darwin GOARCH={{.ARCH | default ARCH}} CGO_ENABLED=1
+        CGO_CFLAGS="-arch {{.CLANG_ARCH}} -mmacosx-version-min={{.MIN_MACOS}}"
+        CGO_LDFLAGS="-arch {{.CLANG_ARCH}} -mmacosx-version-min={{.MIN_MACOS}}"
+        MACOSX_DEPLOYMENT_TARGET={{.MIN_MACOS}}
+        go build {{.BUILD_FLAGS}} -o "{{.OUTPUT}}"
+      - lipo "{{.OUTPUT}}" -verify_arch {{.CLANG_ARCH}}
     vars:
+      CLANG_ARCH: '{{if eq (.ARCH | default ARCH) "arm64"}}arm64{{else}}x86_64{{end}}'
+      MIN_MACOS: '{{if eq (.ARCH | default ARCH) "arm64"}}11.0{{else}}10.15{{end}}'
       BUILD_FLAGS: '{{if eq .DEV "true"}}{{if .EXTRA_TAGS}}-tags {{.EXTRA_TAGS}} {{end}}-buildvcs=false -gcflags=all="-l" -ldflags="-X cursor/internal/buildinfo.Version={{.APP_VERSION}} -X cursor/internal/buildinfo.Commit={{.GIT_COMMIT}}"{{else}}-tags production{{if .EXTRA_TAGS}},{{.EXTRA_TAGS}}{{end}} -trimpath -buildvcs=false -ldflags="-w -s -X cursor/internal/buildinfo.Version={{.APP_VERSION}} -X cursor/internal/buildinfo.Commit={{.GIT_COMMIT}}"{{end}}'
       BINARY_NAME: '{{.BINARY_NAME | default .APP_NAME}}'
       DEFAULT_OUTPUT: '{{.BIN_DIR}}/{{.BINARY_NAME}}'
       OUTPUT: '{{ .OUTPUT | default .DEFAULT_OUTPUT }}'
-    env:
-      GOOS: darwin
-      CGO_ENABLED: 1
-      GOARCH: '{{.ARCH | default ARCH}}'
-      CGO_CFLAGS: "-mmacosx-version-min=10.15"
-      CGO_LDFLAGS: "-mmacosx-version-min=10.15"
-      MACOSX_DEPLOYMENT_TARGET: "10.15"
 
   build:universal:
     summary: 构建 macOS 通用包（amd64 + arm64）
@@ -232,25 +234,48 @@ tasks:
         fi
       - |
         # 清理可能存在的旧挂载点和 DMG 文件
-        for vol in /Volumes/"{{.APP_NAME}}"*; do
-          [ -e "$vol" ] && hdiutil detach "$vol" -force 2>/dev/null || true
-        done
+        cleanup_dmg_mounts() {
+          for vol in /Volumes/"{{.APP_NAME}}"*; do
+            [ -e "$vol" ] && hdiutil detach "$vol" -force 2>/dev/null || true
+          done
+        }
+        create_dmg_with_hdiutil() {
+          local src_mb dmg_size_mb attempt
+          src_mb="$(du -sm "{{.STAGING_DIR}}" | awk '{print $1}')"
+          dmg_size_mb=$((src_mb + 128))
+          for attempt in 1 2 3; do
+            cleanup_dmg_mounts
+            sleep 1
+            rm -f "{{.BIN_DIR}}/{{.DMG_NAME}}"
+            # 显式指定 HFS+ 与富余容量，避免 macOS 上 hdiutil create -srcfolder
+            # 默认 APFS 自动估算容量偏紧导致 No space left on device。
+            if hdiutil create \
+              -volname "{{.APP_NAME}}" \
+              -srcfolder "{{.STAGING_DIR}}" \
+              -fs HFS+ \
+              -size "${dmg_size_mb}m" \
+              -ov \
+              -format UDZO \
+              "{{.BIN_DIR}}/{{.DMG_NAME}}"; then
+              return 0
+            fi
+            echo "hdiutil create attempt ${attempt} failed (size=${dmg_size_mb}m), retrying..."
+            dmg_size_mb=$((dmg_size_mb + 128))
+            sleep 2
+          done
+          return 1
+        }
+        cleanup_dmg_mounts
         sleep 0.5
         rm -f "{{.BIN_DIR}}/{{.DMG_NAME}}"
-        
+
         if command -v create-dmg >/dev/null 2>&1; then
           create-dmg --volname "{{.APP_NAME}}" --window-size 600 400 --icon-size 100 --app-drop-link 450 200 "{{.BIN_DIR}}/{{.DMG_NAME}}" "{{.STAGING_DIR}}" || {
             echo "create-dmg failed, falling back to hdiutil"
-            # 再次清理挂载点（create-dmg 失败时可能留下挂载）
-            for vol in /Volumes/"{{.APP_NAME}}"*; do
-              [ -e "$vol" ] && hdiutil detach "$vol" -force 2>/dev/null || true
-            done
-            sleep 1
-            rm -f "{{.BIN_DIR}}/{{.DMG_NAME}}"
-            hdiutil create -volname "{{.APP_NAME}}" -srcfolder "{{.STAGING_DIR}}" -ov -format UDZO "{{.BIN_DIR}}/{{.DMG_NAME}}"
+            create_dmg_with_hdiutil
           }
         else
-          hdiutil create -volname "{{.APP_NAME}}" -srcfolder "{{.STAGING_DIR}}" -ov -format UDZO "{{.BIN_DIR}}/{{.DMG_NAME}}"
+          create_dmg_with_hdiutil
         fi
       - rm -rf "{{.STAGING_DIR}}"
 

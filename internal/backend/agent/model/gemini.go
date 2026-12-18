@@ -51,6 +51,9 @@ func (adapter *GeminiAdapter) Stream(ctx context.Context, req StreamRequest, sin
 
 	startedAt := time.Now().UTC()
 	finishedAt := time.Time{}
+	if err := validateContextOverride(req.RequestBodyOverride); err != nil {
+		return err
+	}
 	body := cloneRequestBodyOverride(req.RequestBodyOverride)
 	if len(body) == 0 {
 		var err error
@@ -72,6 +75,10 @@ func (adapter *GeminiAdapter) Stream(ctx context.Context, req StreamRequest, sin
 	req.ToolAdmission = admission
 	if req.RequestKnobs != nil {
 		req.RequestKnobs["tool_admission"] = admission.diagnostics()
+	}
+	if err := validateProviderContextBudget(req, modelID, body, "maxOutputTokens"); err != nil {
+		recordLLMSummaryArtifact(req, buildLLMSummaryPayload(req, "gemini", modelID, startedAt, time.Time{}, time.Now().UTC(), "", 0, 0, 0, 0, err))
+		return err
 	}
 	requestURL := geminiEndpointURL(baseURL, modelID, true)
 	recordLLMRequestArtifact(req, "gemini", modelID, "POST", requestURL, body)
@@ -179,7 +186,12 @@ func geminiRequestBody(req StreamRequest, modelID string) (map[string]any, error
 		generationConfig["maxOutputTokens"] = req.MaxTokens
 	}
 	if effort := strings.TrimSpace(req.ReasoningEffort); effort != "" {
-		generationConfig["thinkingConfig"] = map[string]any{"thinkingBudget": geminiThinkingBudget(effort)}
+		budget := geminiThinkingBudget(effort)
+		thinkingConfig := map[string]any{"thinkingBudget": budget}
+		if budget > 0 {
+			thinkingConfig["includeThoughts"] = true
+		}
+		generationConfig["thinkingConfig"] = thinkingConfig
 	}
 	if len(generationConfig) > 0 {
 		body["generationConfig"] = generationConfig
@@ -381,13 +393,12 @@ func (adapter *GeminiAdapter) streamGeminiEvents(resp *http.Response, req Stream
 	// pre-output 重连的读超时错误（见下方 scanner.Err 处理）。
 	var chunkTimedOut bool
 	chunkReadTimeout := providerStreamChunkTimeout(req.ProviderStreamIdleTimeout)
+	// 每流一个复用 timer：见 newStreamChunkDeadline（替代逐行 AfterFunc 的分配）。
+	armChunkReadDeadline, disarmChunkReadDeadline := newStreamChunkDeadline(resp, chunkReadTimeout)
 	for {
-		disarm := func() bool { return false }
-		if d, ok := resetStreamReadDeadline(resp, chunkReadTimeout); ok {
-			disarm = d
-		}
+		armChunkReadDeadline()
 		scanOK := scanner.Scan()
-		chunkTimedOut = chunkTimedOut || disarm()
+		chunkTimedOut = chunkTimedOut || disarmChunkReadDeadline()
 		if !scanOK {
 			break
 		}

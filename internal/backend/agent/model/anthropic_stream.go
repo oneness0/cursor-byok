@@ -14,6 +14,7 @@ import (
 
 	"cursor/gen/agentv1"
 	runtimecore "cursor/internal/backend/agent/core"
+	"cursor/internal/logger"
 )
 
 func (adapter *AnthropicAdapter) Stream(ctx context.Context, req StreamRequest, sink func(ModelEvent) error) error {
@@ -36,6 +37,9 @@ func (adapter *AnthropicAdapter) Stream(ctx context.Context, req StreamRequest, 
 	startedAt := time.Now().UTC()
 	finishedAt := time.Time{}
 	requestURL := anthropicEndpointURL(baseURL)
+	if err := validateContextOverride(req.RequestBodyOverride); err != nil {
+		return err
+	}
 	body := cloneRequestBodyOverride(req.RequestBodyOverride)
 	if len(body) == 0 {
 		thinkingConfig := buildAnthropicThinkingConfig(req)
@@ -125,6 +129,10 @@ func (adapter *AnthropicAdapter) Stream(ctx context.Context, req StreamRequest, 
 	if req.RequestKnobs != nil {
 		req.RequestKnobs["tool_admission"] = admission.diagnostics()
 	}
+	if err := validateProviderContextBudget(req, modelID, body, "max_tokens"); err != nil {
+		recordLLMSummaryArtifact(req, buildLLMSummaryPayload(req, "anthropic", modelID, startedAt, time.Time{}, time.Now().UTC(), "", 0, 0, 0, 0, err))
+		return err
+	}
 	recordLLMRequestArtifact(req, "anthropic", modelID, "POST", requestURL, body)
 
 	customHeaders, err := ParseCustomHeaders(req.CustomHeadersEnabled, req.CustomHeadersJSON)
@@ -209,11 +217,16 @@ func (adapter *AnthropicAdapter) Stream(ctx context.Context, req StreamRequest, 
 		}
 
 		toolBlocks := make(map[int]*anthropicToolAccumulator)
+		// 已完成的工具调用先暂存，等 stop_reason 到达后再交给 forwarder：Anthropic 的
+		// content_block_stop 早于 message_delta，若立即下发，stop_reason=refusal 的被拒回合
+		// 里流出的工具会在得知拒绝之前就被执行（参照 leookun/cursor-byok#423/#500）。
+		var pendingToolEvents []ModelEvent
 		openContentBlocks := make(map[int]struct{})
 		messageStarted := false
 		terminalMessageDelta := false
 		thinkingStarted := time.Time{}
 		currentThinkingSignature := ""
+		currentThinkingOpaque := false
 		thinkParser := &anthropicThinkTagParser{}
 		currentModel := modelID
 		inputTokens := int64(0)
@@ -254,12 +267,14 @@ func (adapter *AnthropicAdapter) Stream(ctx context.Context, req StreamRequest, 
 				ThinkingDurationMS:      duration,
 				ThinkingSignature:       thinkingSignature,
 				ThinkingSignatureSource: thinkingSignatureSource,
+				ThinkingOpaque:          currentThinkingOpaque,
 			}); err != nil {
 				return err
 			}
 			outwardEvent = true
 			thinkingStarted = time.Time{}
 			currentThinkingSignature = ""
+			currentThinkingOpaque = false
 			return nil
 		}
 		emitTextDelta := func(text string) error {
@@ -287,6 +302,7 @@ func (adapter *AnthropicAdapter) Stream(ctx context.Context, req StreamRequest, 
 			if thinkingStarted.IsZero() {
 				thinkingStarted = time.Now()
 			}
+			currentThinkingOpaque = false
 			outwardEvent = true
 			return wrappedSink(ModelEvent{
 				Kind:          ModelEventKindThinkingDelta,
@@ -355,6 +371,10 @@ func (adapter *AnthropicAdapter) Stream(ctx context.Context, req StreamRequest, 
 			if finishReason == "" {
 				finishReason = "message_stop"
 			}
+			if err := releasePendingAnthropicToolEvents(req, currentModel, finishReason, pendingToolEvents, wrappedSink); err != nil {
+				return err
+			}
+			pendingToolEvents = nil
 			if err := wrappedSink(ModelEvent{
 				Kind:              ModelEventKindTurnFinished,
 				OccurredAt:        time.Now().UTC(),
@@ -435,6 +455,15 @@ func (adapter *AnthropicAdapter) Stream(ctx context.Context, req StreamRequest, 
 				applyUsage(event.Message.Usage)
 			case "content_block_start":
 				openContentBlocks[event.Index] = struct{}{}
+				if blockType := strings.TrimSpace(event.ContentBlock.Type); blockType == "thinking" || blockType == "redacted_thinking" {
+					// 先登记思考段：若上游只回 signature（display=omitted）或 redacted_thinking，
+					// content_block_stop 仍会发出 ThinkingCompleted，由 forwarder 展示说明占位。
+					if thinkingStarted.IsZero() {
+						thinkingStarted = time.Now()
+						currentThinkingOpaque = true
+					}
+					streamIdle.MarkEffectiveContent()
+				}
 				if strings.TrimSpace(event.ContentBlock.Type) == "tool_use" {
 					if err := flushTaggedTextTail(); err != nil {
 						return err
@@ -503,7 +532,7 @@ func (adapter *AnthropicAdapter) Stream(ctx context.Context, req StreamRequest, 
 						return err
 					}
 					streamIdle.MarkEffectiveContent()
-					if err := wrappedSink(ModelEvent{
+					pendingToolEvents = append(pendingToolEvents, ModelEvent{
 						Kind:       ModelEventKindToolLikeCompleted,
 						OccurredAt: time.Now().UTC(),
 						Provider:   "anthropic",
@@ -513,9 +542,7 @@ func (adapter *AnthropicAdapter) Stream(ctx context.Context, req StreamRequest, 
 							ToolName: accumulator.Name,
 							ArgsJSON: argsJSON,
 						},
-					}); err != nil {
-						return err
-					}
+					})
 					delete(toolBlocks, event.Index)
 					return nil
 				}
@@ -546,13 +573,12 @@ func (adapter *AnthropicAdapter) Stream(ctx context.Context, req StreamRequest, 
 		// pre-output 重连的读超时错误（见下方 scanner.Err 处理）。
 		var chunkTimedOut bool
 		chunkReadTimeout := providerStreamChunkTimeout(req.ProviderStreamIdleTimeout)
+		// 每流一个复用 timer：见 newStreamChunkDeadline（替代逐行 AfterFunc 的分配）。
+		armChunkReadDeadline, disarmChunkReadDeadline := newStreamChunkDeadline(resp, chunkReadTimeout)
 		for {
-			disarm := func() bool { return false }
-			if d, ok := resetStreamReadDeadline(resp, chunkReadTimeout); ok {
-				disarm = d
-			}
+			armChunkReadDeadline()
 			scanOK := scanner.Scan()
-			chunkTimedOut = chunkTimedOut || disarm()
+			chunkTimedOut = chunkTimedOut || disarmChunkReadDeadline()
 			if !scanOK {
 				break
 			}
@@ -616,6 +642,25 @@ func (adapter *AnthropicAdapter) Stream(ctx context.Context, req StreamRequest, 
 	})
 	if err != nil {
 		return err
+	}
+	return nil
+}
+
+// releasePendingAnthropicToolEvents 在回合收口前按原顺序下发暂存的工具调用；
+// stop_reason=refusal 时整体丢弃，被拒回合的工具一律不执行。
+func releasePendingAnthropicToolEvents(req StreamRequest, model string, finishReason string, events []ModelEvent, sink func(ModelEvent) error) error {
+	if len(events) == 0 {
+		return nil
+	}
+	if strings.EqualFold(strings.TrimSpace(finishReason), "refusal") {
+		logger.Warnf("anthropic refusal dropped streamed tool calls request_id=%s model_call_id=%s model=%s count=%d",
+			strings.TrimSpace(req.RequestID), strings.TrimSpace(req.ModelCallID), model, len(events))
+		return nil
+	}
+	for _, event := range events {
+		if err := sink(event); err != nil {
+			return err
+		}
 	}
 	return nil
 }

@@ -25,6 +25,8 @@ import (
 	modeladapter "cursor/internal/backend/agent/model"
 	protocol "cursor/internal/backend/agent/protocol"
 	"cursor/internal/backend/delegation"
+	"cursor/internal/cursor"
+	"cursor/internal/historymetrics"
 	"cursor/internal/promptinject"
 )
 
@@ -61,6 +63,7 @@ type Service struct {
 	promptInjection        *promptinject.Manager
 	provider               ProviderGateway
 	resolver               modeladapter.ChannelResolver
+	chatPicker             grokChatPicker
 	modelMemory            agentModelMemory
 	maxTokensPersister     maxTokensConfigPersister
 	contextWindowPersister contextWindowPersister
@@ -75,6 +78,7 @@ type Service struct {
 	execBridge               execbridge.ExecBridge
 	interactionBridge        interactionbridge.InteractionBridge
 	appendSeq                *appendSequenceTracker
+	inferenceSessions        inferenceSessions
 	runQueue                 *runQueue
 	startOwnedRunHook        func(InboundIntent) error
 	cursorDelegation         *cursorDelegationBridge
@@ -111,6 +115,9 @@ type Service struct {
 	// 结果不能写回死流，必须凭该记录按会话归属重新落地。
 	backgroundedDelegationMu sync.Mutex
 	backgroundedDelegations  map[string]backgroundedDelegationExec
+	// backgroundedResultSignals 标记哪些会话有新落盘、尚未补进运行中回合的后台任务结果
+	// （key = conversation_id），同样由 backgroundedDelegationMu 保护。
+	backgroundedResultSignals map[string]struct{}
 	// childParentLinkMu 保护 childParentLinks：记录客户端在子代理 RunSSE 上发来的
 	// 父链路 HTTP 头（key = 子 request_id）。native 子代理是独立 conversation，
 	// 这些头是后端唯一能拿到父会话/父 tool_call 的来源。
@@ -136,6 +143,12 @@ type Service struct {
 	// visionProxyPassBudget 控制自动识图在主模型首字前可占用的总时间。
 	// 仅测试可覆盖；生产使用 visionProxyPassTimeout，避免把该运行时策略持久化进历史。
 	visionProxyPassBudget func() time.Duration
+
+	// shutdownCh 在 Shutdown 时关闭，供后台轮询 goroutine（委派进度/看门狗）退出；
+	// 惰性初始化，兼容测试中直接构造的 Service 字面量。
+	shutdownOnce      sync.Once
+	shutdownCloseOnce sync.Once
+	shutdownCh        chan struct{}
 }
 
 // RecentWorkspaceRoot returns the latest non-empty workspace root observed
@@ -309,6 +322,13 @@ func newService(historyRoot string, resolver modeladapter.ChannelResolver, regis
 	return service
 }
 
+func (service *Service) ClearProviderSpend(scope historymetrics.ProviderSpendScope) error {
+	if service == nil {
+		return errors.New("用量存储不可用")
+	}
+	return service.usageStore.ClearProviderSpend(scope)
+}
+
 // ResetUsageMetrics 清空当前 forwarder 持有的全部用量统计。
 func (service *Service) ResetUsageMetrics() error {
 	if service == nil || service.usageStore == nil {
@@ -369,6 +389,12 @@ func (service *Service) BidiAppend(ctx context.Context, req *connect.Request[ais
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("request_id is required"))
 	}
 	appendSeqno := req.Msg.GetAppendSeqno()
+	if handled, err := service.appendInference(ctx, requestID, req.Msg); handled {
+		if err != nil {
+			return nil, err
+		}
+		return connect.NewResponse(&aiserverv1.BidiAppendResponse{}), nil
+	}
 	dataHex := req.Msg.GetData()
 	dataBinary := req.Msg.GetDataBinary()
 	debugData := protocol.BidiAppendDebugData(dataHex, dataBinary)
@@ -389,16 +415,34 @@ func (service *Service) BidiAppend(ctx context.Context, req *connect.Request[ais
 		})
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
+	if err := service.acceptAgentInput(ctx, requestID, appendSeqno, message, clientKind, canonicalHex); err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&aiserverv1.BidiAppendResponse{}), nil
+}
+
+func (service *Service) acceptAgentInput(ctx context.Context, requestID string, appendSeqno int64, message *agentv1.AgentClientMessage, clientKind, canonicalHex string) error {
 	intent, err := service.decodeInboundIntent(requestID, message, clientKind)
 	if err != nil {
-		service.debug.LogBidiRaw(ctx, requestID, "", appendSeqno, debugData, "intent_error", map[string]any{
+		service.debug.LogBidiRaw(ctx, requestID, "", appendSeqno, canonicalHex, "intent_error", map[string]any{
 			"client_kind": strings.TrimSpace(clientKind),
 			"error":       err.Error(),
 		})
 		service.debug.LogBidiDecoded(ctx, requestID, "", appendSeqno, clientKind, message, InboundIntent{RequestID: requestID}, map[string]any{
 			"error": err.Error(),
 		})
-		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+		return connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	// 原生窗口也可能协商回 AgentService。仅在主请求入口选择本地渠道，工具回传沿用本轮设置。
+	if intent.StartsRun && intent.SubagentTypeName == "" && (clientKind == "run_request" || clientKind == "prewarm_request") {
+		if selected := service.chatModelBinding(intent.ConversationID, intent.ModelID); selected != nil && cursor.HasGrokBuildProfile() {
+			model, resolveErr := service.resolveInferenceModel(ctx, selected, true)
+			if resolveErr != nil {
+				return resolveErr
+			}
+			intent.ModelID, intent.ModelName = model.requested.ModelId, model.name
+			intent.ThinkingEffort, intent.RequestedContextWindowTokens, intent.MaxMode = model.effort, model.requestedWindow, false
+		}
 	}
 	service.debug.LogBidiRaw(ctx, requestID, intent.ConversationID, appendSeqno, canonicalHex, "accepted", map[string]any{
 		"client_kind": strings.TrimSpace(clientKind),
@@ -410,7 +454,7 @@ func (service *Service) BidiAppend(ctx context.Context, req *connect.Request[ais
 				"kind":  strings.TrimSpace(intent.Kind),
 				"error": err.Error(),
 			})
-			return connect.NewResponse(&aiserverv1.BidiAppendResponse{}), nil
+			return nil
 		}
 		service.debug.LogRuntime(ctx, requestID, intent.ConversationID, "dispatch_error", map[string]any{
 			"kind":  strings.TrimSpace(intent.Kind),
@@ -420,7 +464,7 @@ func (service *Service) BidiAppend(ctx context.Context, req *connect.Request[ais
 		if strings.TrimSpace(intent.Kind) == "run" {
 			code = connect.CodeInternal
 		}
-		return nil, connect.NewError(code, err)
+		return connect.NewError(code, err)
 	}
 	service.debug.LogRuntime(ctx, requestID, intent.ConversationID, "inbound_intent_dispatched", map[string]any{
 		"kind":            strings.TrimSpace(intent.Kind),
@@ -429,7 +473,7 @@ func (service *Service) BidiAppend(ctx context.Context, req *connect.Request[ais
 		"ignored_reason":  strings.TrimSpace(intent.IgnoredReason),
 	})
 
-	return connect.NewResponse(&aiserverv1.BidiAppendResponse{}), nil
+	return nil
 }
 
 func shouldAcknowledgeInterruptedInboundIntent(intent InboundIntent, err error) bool {
@@ -487,15 +531,19 @@ func (service *Service) waitForRunSSEContinuation(ctx context.Context, requestID
 
 // RunSSE 订阅指定 request 的活动流，优先回放 backlog，在 backlog 清空期间按 5 秒周期发送心跳。
 func (service *Service) RunSSE(ctx context.Context, req *connect.Request[aiserverv1.BidiRequestId], stream *connect.ServerStream[agentv1.AgentServerMessage]) error {
+	requestID := protocol.ReadBidiRequestID(req.Msg)
+	service.rememberChildParentLink(requestID, req.Header())
+	stream.ResponseHeader().Set("X-Cursor-Agent-Transport-Mode", "http1_sse")
+	return service.streamRun(ctx, requestID, stream.Send)
+}
+
+func (service *Service) streamRun(ctx context.Context, requestID string, send func(*agentv1.AgentServerMessage) error) error {
 	if service == nil {
 		return connect.NewError(connect.CodeInternal, fmt.Errorf("forwarder service is nil"))
 	}
-	requestID := protocol.NormalizeRequestID(protocol.ReadBidiRequestID(req.Msg))
 	if requestID == "" {
 		return buildRunSSECustomError(connect.CodeInvalidArgument, "请求参数无效", fmt.Errorf("request_id is required"))
 	}
-	// 子代理的父链路只存在于 RunSSE 请求头里，run_request 不带任何父信息。
-	service.rememberChildParentLink(requestID, req.Header())
 	subscriberID, signal, cursor, err := service.broker.Subscribe(requestID)
 	if err != nil {
 		return buildRunSSECustomError(connect.CodeInvalidArgument, "请求参数无效", err)
@@ -503,21 +551,7 @@ func (service *Service) RunSSE(ctx context.Context, req *connect.Request[aiserve
 	service.debug.LogRunSSE(ctx, requestID, "", "subscribe", map[string]any{
 		"subscriber_id": subscriberID,
 	})
-	defer func() {
-		remaining := service.broker.Unsubscribe(requestID, subscriberID)
-		service.debug.LogRunSSE(context.Background(), requestID, "", "unsubscribe_state", service.runSSEStateDebugFields(requestID))
-		service.debug.LogRunSSE(context.Background(), requestID, "", "unsubscribe", map[string]any{
-			"subscriber_id":         subscriberID,
-			"remaining_subscribers": remaining,
-		})
-		if remaining == 0 {
-			// RunSSE 连接短暂抖动时，给活跃 provider 一段重连宽限期，
-			// 避免把本来还能正常收口的请求直接打成 context canceled。
-			if !service.scheduleOrphanCancelActor(requestID, "[canceled] RunSSE client disconnected") {
-				service.broker.RemoveIfIdle(requestID)
-			}
-		}
-	}()
+	defer service.unsubscribeRun(requestID, subscriberID)
 
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
@@ -533,7 +567,7 @@ func (service *Service) RunSSE(ctx context.Context, req *connect.Request[aiserve
 		if len(backlog) > 0 {
 			for _, event := range backlog {
 				if event.Message != nil {
-					if err := stream.Send(event.Message); err != nil {
+					if err := send(event.Message); err != nil {
 						service.debug.LogRunSSE(ctx, requestID, "", "send_error", map[string]any{
 							"cursor":       cursor,
 							"message_case": agentServerMessageCase(event.Message),
@@ -612,7 +646,7 @@ func (service *Service) RunSSE(ctx context.Context, req *connect.Request[aiserve
 			continue
 		}
 		heartbeat := buildHeartbeatMessage()
-		if err := stream.Send(heartbeat); err != nil {
+		if err := send(heartbeat); err != nil {
 			service.debug.LogRunSSE(ctx, requestID, "", "heartbeat_error", map[string]any{
 				"cursor":       cursor,
 				"message_case": agentServerMessageCase(heartbeat),
@@ -696,12 +730,29 @@ func (service *Service) CloseDebugRecorder() {
 	service.debug.Close()
 }
 
+// shutdownSignal 返回 Shutdown 时关闭的通道，后台轮询 goroutine 据此退出。
+func (service *Service) shutdownSignal() <-chan struct{} {
+	service.shutdownOnce.Do(func() {
+		service.shutdownCh = make(chan struct{})
+	})
+	return service.shutdownCh
+}
+
+func (service *Service) signalShutdown() {
+	service.shutdownSignal()
+	service.shutdownCloseOnce.Do(func() {
+		close(service.shutdownCh)
+	})
+}
+
 // Shutdown 在服务退出前主动取消所有未终态活动流。
 // 这样 RunSSE 能先发出 TurnEnded + canceled endstream，避免 Cursor 只看到连接被硬断后报 RetriableError: Canceled。
 func (service *Service) Shutdown(ctx context.Context) error {
 	if service == nil {
 		return nil
 	}
+	service.signalShutdown()
+	service.inferenceSessions.shutdown()
 	// 停 debug 落盘 worker（放最后执行）：Service 即将被丢弃，recorder 不随它
 	// 关闭的话，每次 Start/SaveConfig 的 rebuild 都会泄漏一个 goroutine 和
 	// 8192 槽的队列。defer 保证所有提前 return 路径（无 broker/无活动流）也会停止。
@@ -720,6 +771,15 @@ func (service *Service) Shutdown(ctx context.Context) error {
 	if service.runQueue != nil {
 		// 关闭调度器：清空所有排队项并禁止晋升，避免关闭期间启动新的 provider 调用。
 		service.runQueue.Close()
+	}
+	// 关闭前冲刷本地状态：响应缓存节流落盘最长延迟 2s、用量事件防抖 2s + 批量
+	// 上限触发，不冲刷的话每次退出固定丢最近 ≤2s 的缓存变更与 token 统计。
+	// 放在 broker nil 早退之前，保证无活动流时同样执行。
+	if flusher, ok := service.provider.(interface{ FlushResponseCacheToDisk() }); ok {
+		flusher.FlushResponseCacheToDisk()
+	}
+	if err := service.usageStore.Flush(); err != nil {
+		logger.Errorf("forwarder usage flush on shutdown failed path=%s err=%v", service.usageStore.path, err)
 	}
 	if service.broker == nil {
 		return nil

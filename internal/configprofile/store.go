@@ -343,11 +343,32 @@ func (store *Store) write(profile storedProfile) error {
 		return err
 	}
 	path := store.profilePath(profile.Summary.ID)
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, payload, 0o600); err != nil {
+	// 唯一临时文件名：并发导入同一 ID 时不再共用 .tmp 导致 Rename 失败或内容交错；
+	// Sync 后再 Rename，避免断电留下空文件。
+	tmpFile, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmp := tmpFile.Name()
+	if _, err := tmpFile.Write(payload); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // validProfileID reports whether an ID is safe to use as a file name inside
@@ -584,8 +605,36 @@ func diffPayload(current serverconfig.Config, incoming profilePayload, domains [
 	}
 	changes := make([]Change, 0)
 	if incoming.Routing != nil {
-		if _, ok := wanted["routing"]; ok && incoming.Routing.Mode != current.Routing.Mode {
-			changes = append(changes, Change{Path: "/routing/mode", ChangeKind: "update", Sensitive: false})
+		if _, ok := wanted["routing"]; ok {
+			if incoming.Routing.Mode != current.Routing.Mode {
+				changes = append(changes, Change{Path: "/routing/mode", ChangeKind: "update", Sensitive: false})
+			}
+			if incoming.Routing.GrokBuildMode != "" && incoming.Routing.GrokBuildMode != current.Routing.GrokBuildMode {
+				changes = append(changes, Change{Path: "/routing/grokBuildMode", ChangeKind: "update"})
+			}
+			if incoming.Routing.GrokBuildMode != "" && incoming.Routing.GrokBuildModelID != current.Routing.GrokBuildModelID {
+				changes = append(changes, Change{Path: "/routing/grokBuildModelID", ChangeKind: "update"})
+			}
+			if incoming.Routing.GrokBuildMode != "" && incoming.Routing.GrokBuildEffort != current.Routing.GrokBuildEffort {
+				changes = append(changes, Change{Path: "/routing/grokBuildEffort", ChangeKind: "update"})
+			}
+			if incoming.Routing.GrokBuildMode != "" && incoming.Routing.GrokBuildChatPicker != current.Routing.GrokBuildChatPicker {
+				changes = append(changes, Change{Path: "/routing/grokBuildChatPicker", ChangeKind: "update"})
+			}
+			if incoming.Routing.GrokBuildProfile != "" {
+				if incoming.Routing.GrokBuildProfile != current.Routing.GrokBuildProfile {
+					changes = append(changes, Change{Path: "/routing/grokBuildProfile", ChangeKind: "update"})
+				}
+				if incoming.Routing.GrokBuildLocalModelID != current.Routing.GrokBuildLocalModelID {
+					changes = append(changes, Change{Path: "/routing/grokBuildLocalModelID", ChangeKind: "update"})
+				}
+				if incoming.Routing.GrokBuildLocalEffort != current.Routing.GrokBuildLocalEffort {
+					changes = append(changes, Change{Path: "/routing/grokBuildLocalEffort", ChangeKind: "update"})
+				}
+				if incoming.Routing.GrokBuildLocalAuto != current.Routing.GrokBuildLocalAuto {
+					changes = append(changes, Change{Path: "/routing/grokBuildLocalAuto", ChangeKind: "update"})
+				}
+			}
 		}
 	}
 	if incoming.Delegation != nil {
@@ -715,6 +764,18 @@ func mergeConfig(current serverconfig.Config, incoming profilePayload, domains [
 	if incoming.Routing != nil {
 		if _, ok := wanted["routing"]; ok {
 			current.Routing.Mode = incoming.Routing.Mode
+			if incoming.Routing.GrokBuildMode != "" {
+				current.Routing.GrokBuildMode = incoming.Routing.GrokBuildMode
+				current.Routing.GrokBuildModelID = incoming.Routing.GrokBuildModelID
+				current.Routing.GrokBuildEffort = incoming.Routing.GrokBuildEffort
+				current.Routing.GrokBuildChatPicker = incoming.Routing.GrokBuildChatPicker
+			}
+			if incoming.Routing.GrokBuildProfile != "" {
+				current.Routing.GrokBuildProfile = incoming.Routing.GrokBuildProfile
+				current.Routing.GrokBuildLocalModelID = incoming.Routing.GrokBuildLocalModelID
+				current.Routing.GrokBuildLocalEffort = incoming.Routing.GrokBuildLocalEffort
+				current.Routing.GrokBuildLocalAuto = incoming.Routing.GrokBuildLocalAuto
+			}
 			current.Routing.Policy = incoming.Routing.Policy
 		}
 	}

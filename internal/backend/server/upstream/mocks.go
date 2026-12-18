@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"cursor/gen/aiserverv1"
+	"cursor/internal/cursor"
 	"cursor/internal/modelcontext"
 	legacyruntime "cursor/internal/runtime"
 
@@ -22,7 +23,7 @@ const (
 	availableModelsDisableUnusedHours = 2400000
 	availableModelsUpgradeHours       = 2
 
-	modelRuntimeThinkingEffortParameterID = "effort"
+	modelRuntimeThinkingEffortParameterID = "reasoning"
 	modelRuntimeContextParameterID        = "context"
 	modelRuntimeFastParameterID           = "fast"
 
@@ -525,7 +526,7 @@ func buildAvailableModelsPayload(reqCtx *RequestContext) (map[string]any, error)
 		defaultModel = modelRefs[0]
 	}
 	modelEntries := buildAvailableModelEntriesForMode(adapters, useModelParameters, explodedVariants)
-	return map[string]any{
+	payload := map[string]any{
 		"backgroundComposerModelConfig": map[string]any{
 			"bestOfNDefaultModels": append([]string(nil), modelRefs...),
 			"defaultModel":         defaultModel,
@@ -574,7 +575,16 @@ func buildAvailableModelsPayload(reqCtx *RequestContext) (map[string]any, error)
 		},
 		"useModelParameters":                useModelParameters,
 		"upgradeUnchangedModelsAfterNHours": availableModelsUpgradeHours,
-	}, nil
+	}
+	// 独立 Agent 窗口会缓存路由视图，需在返回具名模型时显式清除旧的切换按钮。
+	if reqCtx != nil && cursor.IsGrokBuildClient(reqCtx.Headers) {
+		payload["modelNames"] = modelRefs
+		payload["displayConfiguration"] = map[string]any{
+			"routedModelViewConfig": map[string]any{"hideRoutedModelView": true},
+			"namedModelsViewConfig": map[string]any{"namedViewToRoutedModelViewNoButton": map[string]any{}},
+		}
+	}
+	return payload, nil
 }
 
 func buildDefaultModelNudgeDataPayload(reqCtx *RequestContext) (map[string]any, error) {
@@ -593,7 +603,26 @@ func buildUsableModelsPayload(reqCtx *RequestContext) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"models": buildCLIModelDetails(adapters)}, nil
+	return map[string]any{"models": requestModelDetails(reqCtx, adapters)}, nil
+}
+
+// Grok Build 的 Agent 通过本地推理服务调用渠道，模型列表不应携带渠道凭据。
+func requestModelDetails(reqCtx *RequestContext, adapters []legacyruntime.ModelAdapterConfig) []map[string]any {
+	models := buildCLIModelDetails(adapters)
+	if reqCtx != nil && (cursor.IsGrokBuildClient(reqCtx.Headers) || reqCtx.Request != nil && (cursor.HasGrokBuildProfile() || strings.HasPrefix(reqCtx.Request.URL.Path, "/agent.v1.AgentService/"))) {
+		for _, m := range models {
+			delete(m, "apiKeyCredentials")
+		}
+	}
+	return models
+}
+
+func AllowedModelIntentsBuilder(reqCtx *RequestContext) (map[string]any, error) {
+	adapters, err := loadConfiguredModelAdapters(reqCtx)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"modelIntents": collectModelAdapterRefs(adapters)}, nil
 }
 
 func buildDefaultModelForCliPayload(reqCtx *RequestContext) (map[string]any, error) {
@@ -601,7 +630,7 @@ func buildDefaultModelForCliPayload(reqCtx *RequestContext) (map[string]any, err
 	if err != nil {
 		return nil, err
 	}
-	models := buildCLIModelDetails(adapters)
+	models := requestModelDetails(reqCtx, adapters)
 	if len(models) == 0 {
 		return map[string]any{"model": map[string]any{}}, nil
 	}
@@ -759,7 +788,17 @@ func loadConfiguredModelAdapters(reqCtx *RequestContext) ([]legacyruntime.ModelA
 	if reqCtx.Request != nil {
 		ctx = reqCtx.Request.Context()
 	}
-	return reqCtx.Deps.SystemSettingService.ResolveModelAdapters(ctx)
+	adapters, err := reqCtx.Deps.SystemSettingService.ResolveModelAdapters(ctx, cursor.IsGrokBuildClient(reqCtx.Headers))
+	if err != nil {
+		return nil, err
+	}
+	enabled := make([]legacyruntime.ModelAdapterConfig, 0, len(adapters))
+	for _, adapter := range adapters {
+		if !adapter.Disabled {
+			enabled = append(enabled, adapter)
+		}
+	}
+	return enabled, nil
 }
 
 func availableModelsRequestBody(reqCtx *RequestContext) []byte {
@@ -801,7 +840,7 @@ func buildAvailableModelEntriesForMode(adapters []legacyruntime.ModelAdapterConf
 		if modelDisplayName == "" {
 			modelDisplayName = modelID
 		}
-		defaultThinkingEffort := defaultThinkingEffortForAdapter(adapter)
+		defaultThinkingEffort := adapter.DefaultThinkingEffort()
 		if !explodedVariants {
 			defaultThinkingEffort = compactThinkingEffortDefault(defaultThinkingEffort)
 		}
@@ -829,7 +868,7 @@ func buildAvailableModelEntriesForMode(adapters []legacyruntime.ModelAdapterConf
 			"supportsPlanMode":       true,
 			"supportsSandboxing":     true,
 			"supportsThinking":       true,
-			"tagline":                thinkingEffortDisplayName(defaultThinkingEffort),
+			"tagline":                legacyruntime.ThinkingEffortDisplayName(defaultThinkingEffort),
 			"tooltipData": map[string]any{
 				"markdownContent": tooltipMarkdown,
 			},
@@ -842,8 +881,11 @@ func buildAvailableModelEntriesForMode(adapters []legacyruntime.ModelAdapterConf
 			entry["vendor"] = map[string]any{"id": "MODEL_VENDOR_ID_CURSOR", "displayName": "Cursor"}
 		}
 		if useModelParameters {
-			entry["parameterDefinitions"] = buildModelParameterDefinitions(adapter, contextTokens, explodedVariants)
-			entry["variants"] = buildModelVariants(adapter, channelID, modelDisplayName, tooltipMarkdown, defaultThinkingEffort, contextTokens, explodedVariants)
+			menuContextTokens := modelcontext.ResolveContextBudget(modelcontext.ContextBudgetInput{
+				ModelID: adapter.ModelID, ConfiguredTokens: adapter.ContextWindowTokens,
+			}).EffectiveTokens
+			entry["parameterDefinitions"] = buildModelParameterDefinitions(adapter, menuContextTokens, explodedVariants)
+			entry["variants"] = buildModelVariants(adapter, channelID, modelDisplayName, tooltipMarkdown, defaultThinkingEffort, menuContextTokens, explodedVariants)
 		}
 
 		// 还原原生模型选择器元数据：上下文窗口（含 max 模式）、自动上下文上限、
@@ -860,14 +902,15 @@ func buildAvailableModelEntriesForMode(adapters []legacyruntime.ModelAdapterConf
 	return output
 }
 
-// resolveAvailableModelContextTokens 返回模型在 AvailableModels 中上报的上下文窗口
-// token 数：优先 adapter 显式配置的 ContextWindowTokens，其次内置 modelcontext 目录
-// （models.json 的 pattern 规则，first-match-wins）。未知模型返回 0，调用方省略字段。
+// resolveAvailableModelContextTokens 保留未知模型省略容量元数据的兼容行为；
+// 已知容量与渠道配置统一按有效预算取小，MaxMode 不能扩大渠道限制。
 func resolveAvailableModelContextTokens(adapter legacyruntime.ModelAdapterConfig) int {
-	if adapter.ContextWindowTokens > 0 {
-		return adapter.ContextWindowTokens
+	if adapter.ContextWindowTokens <= 0 && modelcontext.WindowTokens(adapter.ModelID) <= 0 {
+		return 0
 	}
-	return modelcontext.WindowTokens(adapter.ModelID)
+	return modelcontext.ResolveContextBudget(modelcontext.ContextBudgetInput{
+		ModelID: adapter.ModelID, ConfiguredTokens: adapter.ContextWindowTokens,
+	}).EffectiveTokens
 }
 
 // resolveAvailableModelDisplayPrice 返回模型选择器中展示的价格（每百万 token，
@@ -1014,19 +1057,48 @@ func buildCLIModelDetails(adapters []legacyruntime.ModelAdapterConfig) []map[str
 	return models
 }
 
+// modelContextOptions 只构造菜单：首项保留合法旧默认，其余档位不超过有效上限。
+// 任意合法的精确配置/自定义值不做千位取整，也不自动提升默认档位。
+func modelContextOptions(effectiveTokens int, defaultTokens int, customTokens ...int) []int {
+	if effectiveTokens <= 0 {
+		return nil
+	}
+	options := make([]int, 0, 9+len(customTokens))
+	seen := make(map[int]bool)
+	add := func(tokens int) {
+		if tokens > 0 && tokens <= effectiveTokens && !seen[tokens] {
+			options = append(options, tokens)
+			seen[tokens] = true
+		}
+	}
+	add(defaultTokens)
+	for _, tokens := range []int{32000, 64000, 128000, 200000, 256000, 500000, 1000000} {
+		add(tokens)
+	}
+	add(effectiveTokens)
+	for _, tokens := range customTokens {
+		add(tokens)
+	}
+	return options
+}
+
 func buildModelParameterDefinitions(adapter legacyruntime.ModelAdapterConfig, contextTokens int, explodedVariants bool) []map[string]any {
-	definitions := buildThinkingEffortParameterDefinitions(adapter.Type, explodedVariants)
-	if contextTokens > 0 {
+	definitions := buildThinkingEffortParameterDefinitions(adapter, explodedVariants)
+	contextOptions := modelContextOptions(contextTokens, contextTokens, adapter.ContextWindowTokens)
+	if len(contextOptions) > 0 {
+		values := make([]map[string]any, 0, len(contextOptions))
+		for _, tokens := range contextOptions {
+			values = append(values, map[string]any{
+				"value": strconv.Itoa(tokens), "displayName": formatCompactTokenCount(tokens),
+			})
+		}
 		definitions = append(definitions, map[string]any{
 			"id":              modelRuntimeContextParameterID,
 			"markdownTooltip": "Context size the model has available.",
 			"name":            "Context",
 			"parameterType": map[string]any{
 				"enumParameter": map[string]any{
-					"values": []map[string]any{{
-						"value":       strconv.Itoa(contextTokens),
-						"displayName": formatCompactTokenCount(contextTokens),
-					}},
+					"values": values,
 				},
 			},
 		})
@@ -1049,15 +1121,15 @@ func buildModelParameterDefinitions(adapter legacyruntime.ModelAdapterConfig, co
 	return definitions
 }
 
-func buildThinkingEffortParameterDefinitions(adapterType string, explodedVariants bool) []map[string]any {
-	values := thinkingEffortValuesForAdapter(adapterType)
+func buildThinkingEffortParameterDefinitions(adapter legacyruntime.ModelAdapterConfig, explodedVariants bool) []map[string]any {
+	values := adapter.ThinkingEffortValues()
 	if !explodedVariants {
 		values = compactThinkingEffortValues(values)
 	}
 	options := make([]map[string]any, 0, len(values))
 	for _, value := range values {
 		options = append(options, map[string]any{
-			"displayName":        thinkingEffortDisplayName(value),
+			"displayName":        legacyruntime.ThinkingEffortDisplayName(value),
 			"increasesModelCost": value == "xhigh" || value == "max",
 			"value":              value,
 		})
@@ -1076,7 +1148,7 @@ func buildThinkingEffortParameterDefinitions(adapterType string, explodedVariant
 }
 
 func buildModelVariants(adapter legacyruntime.ModelAdapterConfig, channelID string, modelDisplayName string, tooltipData string, defaultThinkingEffort string, contextTokens int, explodedVariants bool) []map[string]any {
-	values := orderThinkingEffortValues(thinkingEffortValuesForAdapter(adapter.Type), defaultThinkingEffort)
+	values := orderThinkingEffortValues(adapter.ThinkingEffortValues(), defaultThinkingEffort)
 	if !explodedVariants {
 		values = compactThinkingEffortValues(values)
 	}
@@ -1085,33 +1157,60 @@ func buildModelVariants(adapter legacyruntime.ModelAdapterConfig, channelID stri
 	}
 	channelID = strings.TrimSpace(channelID)
 	modelDisplayName = strings.TrimSpace(modelDisplayName)
-	variants := make([]map[string]any, 0, len(values))
-	for _, value := range values {
-		parameterValues := []map[string]any{{"id": modelRuntimeThinkingEffortParameterID, "value": value}}
-		if contextTokens > 0 {
-			parameterValues = append(parameterValues, map[string]any{"id": modelRuntimeContextParameterID, "value": strconv.Itoa(contextTokens)})
+	contextOptions := modelContextOptions(contextTokens, contextTokens, adapter.ContextWindowTokens)
+	if len(contextOptions) == 0 {
+		// 兼容无 Context 参数的旧 effort-only 调用。
+		contextOptions = []int{0}
+	}
+	fastOptions := []string{"false"}
+	if adapter.FastMode {
+		fastOptions = append(fastOptions, "true")
+	}
+	variants := make([]map[string]any, 0, len(values)*len(contextOptions)*len(fastOptions))
+	for _, tokens := range contextOptions {
+		for _, value := range values {
+			for _, fast := range fastOptions {
+				parameterValues := []map[string]any{{"id": modelRuntimeThinkingEffortParameterID, "value": value}}
+				if tokens > 0 {
+					parameterValues = append(parameterValues, map[string]any{"id": modelRuntimeContextParameterID, "value": strconv.Itoa(tokens)})
+				}
+				if adapter.FastMode {
+					parameterValues = append(parameterValues, map[string]any{"id": modelRuntimeFastParameterID, "value": fast})
+				}
+				variantDisplayName := buildThinkingEffortVariantDisplayName(modelDisplayName, value)
+				if tokens != contextOptions[0] {
+					variantDisplayName += " · " + formatCompactTokenCount(tokens)
+				}
+				if fast == "true" {
+					variantDisplayName += " · Fast"
+				}
+				variant := map[string]any{
+					"displayName":              variantDisplayName,
+					"displayNameOutsidePicker": variantDisplayName,
+					"isDefaultNonMaxConfig":    value == defaultThinkingEffort && tokens == contextOptions[0] && fast == "false",
+					"isMaxMode":                false,
+					"parameterValues":          parameterValues,
+				}
+				if explodedVariants && !isDisabledThinkingEffortValue(value) {
+					variant["tagline"] = legacyruntime.ThinkingEffortDisplayName(value)
+				}
+				if channelID != "" {
+					// 原有默认 Context / Fast=Off 的 ID 不变，已保存模型选择继续匹配。
+					id := channelID + ":" + value
+					if tokens != contextOptions[0] {
+						id += ":context=" + strconv.Itoa(tokens)
+					}
+					if fast == "true" {
+						id += ":fast=true"
+					}
+					variant["variantStringRepresentation"] = id
+				}
+				if strings.TrimSpace(tooltipData) != "" {
+					variant["tooltipData"] = map[string]any{"markdownContent": tooltipData}
+				}
+				variants = append(variants, variant)
+			}
 		}
-		if adapter.FastMode {
-			parameterValues = append(parameterValues, map[string]any{"id": modelRuntimeFastParameterID, "value": "false"})
-		}
-		variantDisplayName := buildThinkingEffortVariantDisplayName(modelDisplayName, value)
-		variant := map[string]any{
-			"displayName":              variantDisplayName,
-			"displayNameOutsidePicker": variantDisplayName,
-			"isDefaultNonMaxConfig":    value == defaultThinkingEffort,
-			"isMaxMode":                false,
-			"parameterValues":          parameterValues,
-		}
-		if explodedVariants && normalizeAvailableModelThinkingEffort(value, true, "") != "disabled" {
-			variant["tagline"] = thinkingEffortDisplayName(value)
-		}
-		if channelID != "" {
-			variant["variantStringRepresentation"] = channelID + ":" + value
-		}
-		if strings.TrimSpace(tooltipData) != "" {
-			variant["tooltipData"] = map[string]any{"markdownContent": tooltipData}
-		}
-		variants = append(variants, variant)
 	}
 	return variants
 }
@@ -1132,10 +1231,10 @@ func formatCompactTokenCount(tokens int) string {
 
 func buildThinkingEffortVariantDisplayName(modelDisplayName string, effortValue string) string {
 	modelDisplayName = html.EscapeString(strings.TrimSpace(modelDisplayName))
-	if normalizeAvailableModelThinkingEffort(effortValue, true, "") == "disabled" {
+	if isDisabledThinkingEffortValue(effortValue) {
 		return modelDisplayName
 	}
-	effortDisplayName := thinkingEffortDisplayName(effortValue)
+	effortDisplayName := legacyruntime.ThinkingEffortDisplayName(effortValue)
 	effortDisplayName = html.EscapeString(strings.TrimSpace(effortDisplayName))
 	if modelDisplayName == "" {
 		return `<span class="ui-model-picker__item-tagline" style="color: var(--cursor-text-secondary); white-space: nowrap;">:icon-brain: ` + effortDisplayName + `</span>`
@@ -1143,37 +1242,31 @@ func buildThinkingEffortVariantDisplayName(modelDisplayName string, effortValue 
 	return modelDisplayName + ` <span class="ui-model-picker__item-tagline" style="color: var(--cursor-text-secondary); white-space: nowrap;">:icon-brain: ` + effortDisplayName + `</span>`
 }
 
-func thinkingEffortValuesForAdapter(adapterType string) []string {
-	values := []string{"disabled", "low", "medium", "high", "xhigh"}
-	if adapterType := strings.ToLower(strings.TrimSpace(adapterType)); adapterType == "openai" || adapterType == "anthropic" {
-		values = append(values, "max")
-	}
-	return values
-}
-
 func compactThinkingEffortValues(values []string) []string {
-	compactValues := []string{"low", "medium", "high", "xhigh"}
-	available := make(map[string]bool, len(values))
+	// compact 参数模式下仅去掉 disabled（思考开关由客户端自身控制）；max 与
+	// 自定义档位必须保留，否则 Cursor 的 Effort 下拉永远不会出现这些选项，
+	// 渠道配置的 max 上限也就无从选择。
+	output := make([]string, 0, len(values))
 	for _, value := range values {
-		available[value] = true
-	}
-
-	output := make([]string, 0, len(compactValues))
-	for _, value := range compactValues {
-		if available[value] {
-			output = append(output, value)
+		normalized := strings.ToLower(strings.TrimSpace(value))
+		if normalized == "" || normalized == "disabled" {
+			continue
 		}
+		output = append(output, normalized)
 	}
 	return output
 }
 
 func compactThinkingEffortDefault(value string) string {
-	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "low", "medium", "high", "xhigh":
-		return strings.ToLower(strings.TrimSpace(value))
-	case "max":
-		return "xhigh"
+	normalized := strings.ToLower(strings.TrimSpace(value))
+	switch normalized {
+	case "low", "medium", "high", "xhigh", "max":
+		return normalized
 	default:
+		// 自定义档位作为渠道默认档位时原样展示；disabled/空/未知回退 medium。
+		if modelcontext.NormalizeCustomThinkingEffort(normalized) != "" {
+			return normalized
+		}
 		return "medium"
 	}
 }
@@ -1195,46 +1288,10 @@ func orderThinkingEffortValues(values []string, defaultValue string) []string {
 	return output
 }
 
-func defaultThinkingEffortForAdapter(adapter legacyruntime.ModelAdapterConfig) string {
-	if strings.EqualFold(strings.TrimSpace(adapter.Type), "anthropic") {
-		return normalizeAvailableModelThinkingEffort(adapter.AnthropicThinkingEffort, true, "xhigh")
-	}
-	return normalizeAvailableModelThinkingEffort(adapter.ReasoningEffort, true, "medium")
-}
-
-func normalizeAvailableModelThinkingEffort(raw string, allowMax bool, fallback string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "disabled", "low", "medium", "high", "xhigh":
-		return strings.ToLower(strings.TrimSpace(raw))
-	case "disable", "off", "none", "false", "no", "0":
-		return "disabled"
-	case "max":
-		if allowMax {
-			return "max"
-		}
-		return fallback
-	default:
-		return fallback
-	}
-}
-
-func thinkingEffortDisplayName(value string) string {
-	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "disabled":
-		return "Disabled"
-	case "low":
-		return "Low"
-	case "medium":
-		return "Medium"
-	case "high":
-		return "High"
-	case "xhigh":
-		return "Extra High"
-	case "max":
-		return "Max"
-	default:
-		return strings.TrimSpace(value)
-	}
+// isDisabledThinkingEffortValue 判断档位值是否为 disabled（对自定义档位安全：
+// 未知值不会被误判为 disabled）。
+func isDisabledThinkingEffortValue(value string) bool {
+	return strings.EqualFold(strings.TrimSpace(value), "disabled")
 }
 
 func collectModelAdapterRefs(adapters []legacyruntime.ModelAdapterConfig) []string {

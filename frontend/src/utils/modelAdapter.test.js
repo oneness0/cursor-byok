@@ -84,3 +84,76 @@ test("normalizeModelAdapter：无密钥池时输出空数组且不生成幻影�
   });
   assert.deepEqual(legacy.apiKeys, []);
 });
+
+test("normalizeModelAdapter：自定义思考档位仅 openai 渠道保留并去重", async () => {
+  const { normalizeModelAdapter } = await import("./modelAdapter.js");
+  const adapter = normalizeModelAdapter({
+    displayName: "自定义档位",
+    type: "openai",
+    baseURL: "https://api.example.com/v1",
+    apiKey: "sk-x",
+    modelID: "vendor-model",
+    customThinkingEfforts: ["adaptive", "ADAPTIVE", "deep-think", "max", "带空格"],
+  });
+  assert.deepEqual(adapter.customThinkingEfforts, ["adaptive", "deep-think"]);
+
+  const anthropic = normalizeModelAdapter({
+    displayName: "anthropic 忽略",
+    type: "anthropic",
+    baseURL: "https://api.example.com",
+    apiKey: "sk-ant",
+    modelID: "claude-fable-5",
+    customThinkingEfforts: ["adaptive"],
+  });
+  assert.deepEqual(anthropic.customThinkingEfforts, []);
+});
+
+test("normalizeModelAdapter：reasoningEffort 允许选自定义档位作默认，未命中回落 medium", async () => {
+  const { normalizeModelAdapter } = await import("./modelAdapter.js");
+  const base = {
+    displayName: "默认档位",
+    type: "openai",
+    baseURL: "https://api.example.com/v1",
+    apiKey: "sk-x",
+    modelID: "vendor-model",
+    customThinkingEfforts: ["adaptive"],
+  };
+  assert.equal(normalizeModelAdapter({ ...base, reasoningEffort: "Adaptive" }).reasoningEffort, "adaptive");
+  assert.equal(normalizeModelAdapter({ ...base, reasoningEffort: "turbo" }).reasoningEffort, "medium");
+  assert.equal(normalizeModelAdapter({ ...base }).reasoningEffort, "medium");
+});
+
+test("normalizeCustomThinkingEfforts：token 形态校验与限量", async () => {
+  const { normalizeCustomThinkingEfforts } = await import("./modelAdapter.js");
+  assert.deepEqual(
+    normalizeCustomThinkingEfforts(["Adaptive", "v2_think", "none", "-bad", "a:b", "max", ""]),
+    ["adaptive", "v2_think", "none"],
+  );
+  const capped = normalizeCustomThinkingEfforts(["a1", "b2", "c3", "d4", "e5", "f6", "g7", "h8", "i9", "j0"]);
+  assert.equal(capped.length, 8);
+  assert.deepEqual(normalizeCustomThinkingEfforts(undefined), []);
+});
+
+test("保存与重新归一化往返保留小窗口，能力识别不覆盖渠道设置", async () => {
+  const { normalizeModelAdapter } = await import("./modelAdapter.js");
+  const { resolveModelCapabilities } = await import("./modelContext.js");
+  for (const source of ["third_party", "cursor_account"]) {
+    for (const field of ["contextWindowTokens", "context_window_tokens", "max_input_tokens"]) {
+      const original = { source, type: "openai", modelID: "gpt-6.1-sol", [field]: 32000 };
+      const saved = JSON.parse(JSON.stringify(normalizeModelAdapter(original)));
+      const reloaded = normalizeModelAdapter(saved);
+      assert.equal(reloaded.contextWindowTokens, 32000, `${source}/${field}`);
+      assert.equal(resolveModelCapabilities(reloaded.modelID).contextWindowTokens, 1050000);
+      assert.equal(reloaded.maxCompletionTokens, 0);
+    }
+  }
+});
+
+test("未知供应商模型的旧限制与输出设置各自保留", async () => {
+  const { normalizeModelAdapter } = await import("./modelAdapter.js");
+  const adapter = normalizeModelAdapter({
+    type: "openai", modelID: "owner/custom", contextWindowTokens: 16000, maxCompletionTokens: 4096,
+  });
+  assert.equal(normalizeModelAdapter(adapter).contextWindowTokens, 16000);
+  assert.equal(adapter.maxCompletionTokens, 4096);
+});

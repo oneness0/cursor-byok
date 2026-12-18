@@ -75,6 +75,7 @@ const (
 	streamTimerCheckpointBlobs      streamTimerKind = "checkpoint_blobs"
 	streamTimerOrphanCancel         streamTimerKind = "orphan_cancel"
 	streamTimerTurnStale            streamTimerKind = "turn_stale"
+	streamTimerProviderRetry        streamTimerKind = "provider_retry"
 )
 
 // orphan cancel 在「客户端已断连、但任务仍在推进」时不立刻取消，而是按更长的间隔反复
@@ -92,6 +93,8 @@ type streamProviderEvent struct {
 	Event modeladapter.ModelEvent
 	Done  bool
 	Err   error
+	// OnAccepted is executed by the actor only after the provider token is checked.
+	OnAccepted func()
 }
 
 type streamTimerEvent struct {
@@ -150,7 +153,10 @@ func (service *Service) dispatchInboundIntent(intent InboundIntent) error {
 	}
 	if strings.TrimSpace(intent.Kind) == "run" {
 		service.reconcileStaleRunQueueOwner(intent.ConversationID)
-		result, ownerRequestID, queuePosition := service.runQueue.Submit(intent)
+		result, ownerRequestID, queuePosition, err := service.runQueue.SubmitChecked(intent, validateDuplicateContextSelection)
+		if err != nil {
+			return err
+		}
 		switch result {
 		case runQueueQueued:
 			logger.Infof("forwarder conversation run queued request_id=%s conversation_id=%s owner_request_id=%s queue_len=%d queue_position=%d",
@@ -692,6 +698,9 @@ func (service *Service) handleProviderEvent(stream *ActiveStream, payload *strea
 	if !providerTokenMatches(stream, payload.Token) {
 		return nil
 	}
+	if payload.OnAccepted != nil {
+		payload.OnAccepted()
+	}
 	if payload.Done {
 		return service.handleProviderDoneEvent(stream, payload)
 	}
@@ -776,8 +785,13 @@ func (service *Service) applyProviderModelEvent(stream *ActiveStream, event mode
 			stream.ProviderAccumulatedReasoningItemID = strings.TrimSpace(event.ProviderItemID)
 			stream.ProviderAccumulatedReasoningStatus = strings.TrimSpace(event.ProviderStatus)
 			stream.ProviderAccumulatedReasoningSummary = append([]byte(nil), event.ProviderSummary...)
+			stream.UpdatedAt = time.Now().UTC()
+			stream.mu.Unlock()
+		}
+		if strings.TrimSpace(event.ThinkingSignature) != "" || event.ThinkingOpaque {
+			stream.mu.Lock()
 			shouldEmitSyntheticThinking = len(bytes.TrimSpace(stream.ProviderAccumulatedReasoning)) == 0 &&
-				strings.TrimSpace(event.ThinkingSignatureSource) == modeladapter.ReasoningSignatureSourceOpenAIResponses
+				(event.ThinkingOpaque || strings.TrimSpace(event.ThinkingSignatureSource) == modeladapter.ReasoningSignatureSourceOpenAIResponses)
 			if shouldEmitSyntheticThinking {
 				encryptedOnlyThinking = true
 				if stream.ProviderSyntheticThinkingStartedAt.IsZero() {
@@ -805,7 +819,7 @@ func (service *Service) applyProviderModelEvent(stream *ActiveStream, event mode
 		if shouldEmitSyntheticThinking {
 			// encrypted-only 场景：首次发布合成占位文本，让用户看到 thinking 指示。
 			if err := service.broker.Publish(requestID, StreamEvent{
-				Message: buildThinkingDeltaMessage("模型正在加密推理中，请稍候……", event.ThinkingStyle),
+				Message: buildThinkingDeltaMessage(opaqueThinkingPlaceholder(event.ThinkingSignatureSource), event.ThinkingStyle),
 			}); err != nil {
 				return err
 			}
@@ -1040,6 +1054,18 @@ func (service *Service) handleProviderDoneEvent(stream *ActiveStream, payload *s
 		flushPartialOutput := func() error {
 			return service.flushAssistantText(stream, conversationID, turnSeq, requestID, accumulatedText, accumulatedReasoning, accumulatedReasoningSignature, accumulatedReasoningSignatureSource, accumulatedReasoningItemID, accumulatedReasoningStatus, accumulatedReasoningSummary, false)
 		}
+		var invalidBudget *modeladapter.ContextBudgetValidationError
+		if errors.As(payload.Err, &invalidBudget) {
+			return service.failStreamIfNonTerminal(stream, "context_budget_invalid", payload.Err)
+		}
+		// 工具计数在收口时已清零，必须用本次调用的快照阻止重复执行。
+		if !hadToolInvocation {
+			if recovered, err := service.recoverFromContextBudgetExceeded(stream, payload.Err); err != nil {
+				return service.failStreamIfNonTerminal(stream, compactionOverflowTerminalCode, err)
+			} else if recovered {
+				return nil
+			}
+		}
 		// 优先处理「上下文超限」：尝试强制压缩上下文并重试，而不是直接判失败。
 		// 这能挽救因 contextWindowTokens 配置偏大（或模型真实窗口小于配置）导致的 context_length_exceeded。
 		if isContextLengthExceededError(payload.Err) {
@@ -1097,6 +1123,12 @@ func (service *Service) handleProviderDoneEvent(stream *ActiveStream, payload *s
 				}
 				return nil
 			}
+		}
+		// 已产出后中断：router 不会重放，这里落盘部分输出并延迟续写，而不是直接判失败。
+		if retried, err := service.scheduleProviderStreamRetry(stream, payload.Err, accumulatedText, accumulatedReasoning, accumulatedReasoningSignature, accumulatedReasoningSignatureSource, accumulatedReasoningItemID, accumulatedReasoningStatus, accumulatedReasoningSummary, hadToolInvocation); err != nil {
+			return service.failStreamIfNonTerminal(stream, "unknown", err)
+		} else if retried {
+			return nil
 		}
 		var providerErr providerTerminalError
 		if errors.As(payload.Err, &providerErr) {
@@ -1187,7 +1219,9 @@ func (service *Service) handleProviderDoneEvent(stream *ActiveStream, payload *s
 	// content_filter 是 provider 内容策略拦截而非正常收尾：此时流内即使出现过工具调用，
 	// 其参数往往已被过滤或截断，照常执行会绕过安全策略（参照上游 aa47152f 的语义：
 	// 被内容过滤回合的工具调用一律拒绝，回合按正常结束收口）。
-	contentFiltered := strings.TrimSpace(finishReason) == "content_filter"
+	// Anthropic 的 stop_reason=refusal（以及 Gemini SAFETY 归一化后的 refusal）语义相同：
+	// 被拒回合若续写，只会以同样的拒绝反复请求（参照 leookun/cursor-byok#500/#423）。
+	contentFiltered := isPolicyBlockedFinishReason(finishReason)
 	if (hadToolInvocation || shouldResumeAfterToolResults(finishReason)) && !terminalToolInvocation && !contentFiltered {
 		if err := service.publishCheckpoint(requestID, conversationID); err != nil {
 			return service.failStreamIfNonTerminal(stream, "unknown", err)
@@ -1219,6 +1253,13 @@ func (service *Service) handleProviderDoneEvent(stream *ActiveStream, payload *s
 	// 已向用户发送过正文时，通用续写会重复或篡改已展示的上下文。保留部分正文，
 	// 以明确失败终态收口，让客户端和后续回合都知道回复并未完整结束。
 	if isMaxOutputTokensTruncation(finishReason) && !hadToolInvocation && strings.TrimSpace(accumulatedText) != "" {
+		// 先按「从已有输出处继续」自动续写（最多 providerOutputContinuationLimit 次），
+		// 用尽后再以明确的截断失败终态收口。
+		if continued, err := service.scheduleOutputLimitContinuation(stream, conversationID, turnSeq, requestID, modelCallID, usage, finishReason); err != nil {
+			return service.failStreamIfNonTerminal(stream, "unknown", err)
+		} else if continued {
+			return nil
+		}
 		service.setTurnPhase(stream, TurnPhaseFailed)
 		return service.closeStreamWithOutputTruncation(
 			stream,
@@ -1355,6 +1396,8 @@ func (service *Service) handleTimerEvent(stream *ActiveStream, payload *streamTi
 		return service.recoverStaleInteractionWithoutResponse(stream, payload)
 	case streamTimerTurnStale:
 		return service.handleTurnStaleTimeout(stream, payload)
+	case streamTimerProviderRetry:
+		return service.handleProviderRetryTimer(stream)
 	case streamTimerCheckpointBlobs:
 		// checkpoint blob 同步超时：Cursor 断连/blob 确认丢失时，若无人处理，
 		// stream 会永久卡在 TurnPhaseCheckpointing，终态 endstream 永不发出，

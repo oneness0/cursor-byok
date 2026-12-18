@@ -13,6 +13,11 @@ export function normalizeRouteMode(value) {
   return SUPPORTED_ROUTE_MODES.has(normalized) ? normalized : "local";
 }
 
+export function normalizeGrokBuildMode(value) {
+  const mode = asString(value).trim().toLowerCase();
+  return mode === "connected" || mode === "compat" ? mode : "native";
+}
+
 const SUPPORTED_COMPUTER_USE_MODES = new Set(["desktop", "browser"]);
 export function normalizeComputerUseMode(value) {
   const normalized = asString(value).toLowerCase();
@@ -34,6 +39,9 @@ export function validateConfigPayload(payload) {
   if (!SUPPORTED_ROUTE_MODES.has(mode)) {
     return "运行模式仅支持 local 或 upstream";
   }
+  if (payload?.externalApi?.enabled && !asString(payload.externalApi.apiKey).trim()) {
+    return "启用 External API 前请先填写本机 API Key";
+  }
   return "";
 }
 
@@ -44,6 +52,15 @@ export function normalizeLocalResponseCache(source) {
     ttlSeconds: asPositiveInteger(raw.ttlSeconds),
     maxEntries: asPositiveInteger(raw.maxEntries),
     persist: asBoolean(raw.persist, true),
+  };
+}
+
+// 本机 External API 配置：API Key 只存在后端配置，不写入前端 localStorage 快照。
+export function normalizeExternalAPI(source) {
+  const raw = source && typeof source === "object" ? source : {};
+  return {
+    enabled: asBoolean(raw.enabled),
+    apiKey: asString(raw.apiKey).trim(),
   };
 }
 
@@ -182,6 +199,15 @@ export function normalizeConfig(source) {
       : asBoolean(raw.autoDisableFailedModels),
     routing: {
       mode: normalizeRouteMode(routing.mode ?? raw.routingMode),
+      grokBuildMode: normalizeGrokBuildMode(routing.grokBuildMode ?? raw.grokBuildMode),
+      grokBuildProfile: asString(routing.grokBuildProfile).trim().toLowerCase() === "local" ? "local" : "account",
+      grokBuildLocalModelID: asString(routing.grokBuildLocalModelID).trim(),
+      grokBuildEffort: asString(routing.grokBuildEffort).trim(),
+      grokBuildLocalEffort: asString(routing.grokBuildLocalEffort).trim(),
+      grokBuildLocalAuto: asBoolean(routing.grokBuildLocalAuto),
+      grokBuildModelID: asString(routing.grokBuildModelID).trim(),
+      grokBuildChatPicker: asBoolean(routing.grokBuildChatPicker),
+      ...(routing.policy ? { policy: routing.policy } : {}),
     },
     homeMetrics: {
       includeCacheWriteInHitRate: asBoolean(homeMetrics.includeCacheWriteInHitRate),
@@ -191,6 +217,7 @@ export function normalizeConfig(source) {
     billingQuery: {
       enabled: billingQuery.enabled === undefined ? true : asBoolean(billingQuery.enabled),
     },
+    externalAPI: normalizeExternalAPI(raw.externalAPI || raw.externalApi),
     // 本地响应缓存配置：保留在归一化白名单中，避免任何一次配置保存把它清空回默认值
     localResponseCache: normalizeLocalResponseCache(raw.localResponseCache),
     mirrorCapture: normalizeMirrorCapture(raw.mirrorCapture),

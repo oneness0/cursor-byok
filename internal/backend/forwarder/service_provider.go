@@ -6,6 +6,7 @@ import (
 	"cursor/gen/agentv1"
 	"cursor/internal/apperror"
 	modeladapter "cursor/internal/backend/agent/model"
+	"cursor/internal/cursor"
 	"cursor/internal/logger"
 	"cursor/internal/modelcontext"
 	"cursor/internal/safego"
@@ -70,6 +71,11 @@ func (service *Service) driveProvider(stream *ActiveStream) error {
 	stream.CurrentModelCallID = uuid.NewString()
 	stream.CurrentProviderToken++
 	currentToken := stream.CurrentProviderToken
+	// 仅本次调用的输出会阻止发送前的预算恢复，续写不能继承上一轮的增量。
+	stream.ProviderTextDeltaCount = 0
+	stream.ProviderThinkingDeltaCount = 0
+	stream.ProviderThinkingCompletedCount = 0
+	stream.ProviderThinkingSuppressedCount = 0
 	stream.ProviderAccumulatedText = nil
 	stream.ProviderAccumulatedReasoning = nil
 	stream.ProviderAccumulatedReasoningSignature = ""
@@ -93,8 +99,10 @@ func (service *Service) driveProvider(stream *ActiveStream) error {
 	modelName := stream.ModelName
 	thinkingEffort := stream.ThinkingEffort
 	maxMode := stream.MaxMode
+	requestedContextWindowTokens := stream.RequestedContextWindowTokens
 	mode := stream.Mode
 	latestUserText := stream.LatestUserText
+	allowChatPicker := currentPass == 1 && stream.CheckpointConversation != nil && stream.CheckpointConversation.SubagentTypeName == ""
 	customSystemPrompt := stream.CustomSystemPrompt
 	thinkingCompletedPublished := stream.ProviderSyntheticThinkingPublished
 	thinkingDeltaCount := stream.ProviderThinkingDeltaCount
@@ -110,6 +118,23 @@ func (service *Service) driveProvider(stream *ActiveStream) error {
 		})
 	}
 
+	if allowChatPicker && parsePickerCommand(latestUserText) != nil && cursor.HasGrokBuildProfile() {
+		if reply := service.chatPickerReply(conversationID, modelID, latestUserText); reply != "" {
+			if err := service.applyProviderModelEvent(stream, modeladapter.ModelEvent{Kind: modeladapter.ModelEventKindTextDelta, Text: reply}); err != nil {
+				return err
+			}
+			if err := service.applyProviderModelEvent(stream, modeladapter.ModelEvent{Kind: modeladapter.ModelEventKindTurnFinished, FinishReason: "stop"}); err != nil {
+				return err
+			}
+			return service.handleProviderDoneEvent(stream, &streamProviderEvent{})
+		}
+	}
+
+	// 后台化任务若在本回合运行期间跑完，在本次 pass 前把结果补进当前回合，
+	// 而不是等到用户再发下一条消息（参照 leookun/cursor-byok#487）。失败只记日志，不阻断回合。
+	if err := service.injectBackgroundedResultsIntoActiveTurn(stream, conversationID, requestID); err != nil {
+		logger.Errorf("forwarder inject backgrounded delegation results failed request_id=%s conversation_id=%s err=%v", strings.TrimSpace(requestID), strings.TrimSpace(conversationID), err)
+	}
 	conversation, _, _, err := service.snapshotCheckpointConversation(stream)
 	if err != nil {
 		service.setTurnPhase(stream, TurnPhaseFailed)
@@ -138,7 +163,10 @@ func (service *Service) driveProvider(stream *ActiveStream) error {
 	var activeTurnProjectionStats *activeTurnToolResultCompactionStats
 	projectionSidecarHit := false
 	projectionInvalidationReason := ""
-	if !manualCompactionRequested && service.contextProjectionPressureExceeded(stream, canonicalConversation, canonicalCompiled) {
+	stream.mu.Lock()
+	budgetProjectionRequired := stream.ContextBudgetRetryCount > 0
+	stream.mu.Unlock()
+	if !manualCompactionRequested && (budgetProjectionRequired || service.contextProjectionPressureExceeded(stream, canonicalConversation, canonicalCompiled)) {
 		projectedConversation, projectionState, active, invalidationReason := service.prepareConversationContextProjectionState(canonicalConversation, contextProjectionModelKey(stream))
 		if active {
 			projectedCompiled, compileErr := service.compiler.Compile(projectedConversation, mode, latestUserText, modelName, customSystemPrompt)
@@ -157,7 +185,7 @@ func (service *Service) driveProvider(stream *ActiveStream) error {
 	}
 	if activeContextProjection != nil && service.contextProjectionPressureExceeded(stream, conversation, compiled) {
 		contextWindowTokens := compactionContextWindowSize(conversation)
-		reserveTokens := service.resolveCompactionReserveTokens(modelID)
+		reserveTokens := service.streamCompactionReserveTokens(stream, conversation)
 		if reserveTokens <= 0 {
 			reserveTokens = compactionAutoReserveTokens
 		}
@@ -234,6 +262,12 @@ func (service *Service) driveProvider(stream *ActiveStream) error {
 	maxTokens, requestKnobs := service.resolveProviderOutputBudget(modelID, modelName, conversation, compiled, thinkingEffort, recoveryFloor)
 	stream.mu.Lock()
 	stream.ProviderRequestMaxTokens = maxTokens
+	// provider 不回报 usage 时（部分中转站/本地模型），用本次请求的估算值兜底上下文用量，
+	// 避免 Cursor 上下文指示与自动压缩永远停在 0（参照 leookun/cursor-byok#460）。
+	stream.ProviderEstimatedPromptTokens = 0
+	if estimate, ok := requestKnobs["compiled_prompt_tokens_estimate"].(int64); ok && estimate > 0 {
+		stream.ProviderEstimatedPromptTokens = estimate
+	}
 	stream.mu.Unlock()
 	// max_tokens 超限恢复：若本回合因中转站 400 触发过降级重试，用恢复上限覆盖预算，
 	// 确保重试请求的 max_tokens 不超过中转站真实限制。
@@ -269,7 +303,7 @@ func (service *Service) driveProvider(stream *ActiveStream) error {
 		canonicalCompiled,
 		compiled,
 		compactionContextWindowSize(conversation),
-		service.resolveCompactionReserveTokens(modelID),
+		service.streamCompactionReserveTokens(stream, conversation),
 		maxTokens,
 		0,
 		1,
@@ -286,6 +320,8 @@ func (service *Service) driveProvider(stream *ActiveStream) error {
 		requestKnobs = map[string]any{}
 	}
 	requestKnobs["context_projection"] = projectionDiagnostics
+	requestKnobs["requested_context_window_tokens"] = requestedContextWindowTokens
+	requestKnobs["context_budget"] = service.resolveStreamContextBudget(stream)
 	service.debug.LogRuntime(context.Background(), requestID, conversationID, "context_projection_applied", projectionDiagnostics)
 	ctx, cancel := context.WithCancel(context.Background())
 	stream.mu.Lock()
@@ -305,25 +341,27 @@ func (service *Service) driveProvider(stream *ActiveStream) error {
 	service.setTurnPhase(stream, TurnPhaseProviderRunning)
 
 	providerRequest := ProviderRequest{
-		RequestID:          requestID,
-		ConversationID:     conversationID,
-		RunID:              requestID,
-		ModelCallID:        modelCallID,
-		ModelID:            modelID,
-		ModelName:          modelName,
-		Role:               "parent",
-		ExecutionMode:      "parent",
-		Mode:               compiled.Mode,
-		ThinkingEffort:     compiled.Mode.String(),
-		MaxMode:            maxMode,
-		Messages:           compiled.Messages,
-		StableMessageCount: compiled.StableMessageCount,
-		Tools:              compiled.Tools,
-		MaxTokens:          maxTokens,
-		RequestKnobs:       requestKnobs,
-		CompileSummary:     compiled.CompileSummary,
-		Observer:           service.recorder,
-		ArtifactPaths:      &modeladapter.LLMArtifactPaths{},
+		RequestID:                    requestID,
+		ConversationID:               conversationID,
+		RunID:                        requestID,
+		ModelCallID:                  modelCallID,
+		ModelID:                      modelID,
+		ModelName:                    modelName,
+		Role:                         "parent",
+		ExecutionMode:                "parent",
+		Mode:                         compiled.Mode,
+		ThinkingEffort:               compiled.Mode.String(),
+		MaxMode:                      maxMode,
+		RequestedContextWindowTokens: requestedContextWindowTokens,
+		ContextWindowTokens:          int(compactionContextWindowSize(conversation)),
+		Messages:                     compiled.Messages,
+		StableMessageCount:           compiled.StableMessageCount,
+		Tools:                        compiled.Tools,
+		MaxTokens:                    maxTokens,
+		RequestKnobs:                 requestKnobs,
+		CompileSummary:               compiled.CompileSummary,
+		Observer:                     service.recorder,
+		ArtifactPaths:                &modeladapter.LLMArtifactPaths{},
 	}
 	// native 子代理流放宽上游看门狗：子代理会话带 SubagentTypeName，可能合法长静默
 	// （长思考/慢工具），由 native 无进展看门狗（5min）兜底；父代理流保持全局默认。
@@ -347,12 +385,14 @@ func (service *Service) driveProvider(stream *ActiveStream) error {
 	// 目录未覆盖审计：模型名不在内置能力目录时记录一次（进程内按模型名去重）。
 	// 只做观测，不改变请求内容、渠道选择或预算；供用户排查「能力未知的模型」入口。
 	service.auditCatalogUncovered(context.Background(), requestID, conversationID, modelName)
-	var markProjectionApplied func()
-	if activeContextProjection != nil {
-		markProjectionApplied = func() {
+	markProjectionApplied := func() {
+		if activeContextProjection != nil {
 			if err := service.markContextProjectionApplied(canonicalConversation, activeContextProjection); err != nil {
 				logger.Errorf("forwarder context projection applied marker failed request_id=%s conversation_id=%s: %v", strings.TrimSpace(requestID), strings.TrimSpace(conversationID), err)
 			}
+		}
+		if err := service.persistPreparedContextUsage(stream, estimateCompiledPromptTokensAnchored(conversation, compiled), activeContextProjection); err != nil {
+			logger.Errorf("forwarder prepared context checkpoint failed request_id=%s conversation_id=%s: %v", requestID, conversationID, err)
 		}
 	}
 	safego.GoWithPanicHandler("forwarder:provider-stream", func() {
@@ -421,9 +461,6 @@ func (service *Service) resolveProviderOutputBudget(modelID string, modelName st
 		catalogModelKey = strings.TrimSpace(modelID)
 	}
 	catalogMax := int64(modelcontext.MaxOutputTokens(catalogModelKey))
-	// 思考模型不受 catalog 硬上限压制：目录若把思考模型的 maxOutput 记小了
-	//（如旧数据 4096/8192），思考 token 会耗尽预算复现零输出截断；极少数中转站
-	// 对超限 max_tokens 返回 400，由 recoverFromMaxTokensExceeded 降级兜底。
 	catalogSupportsThinking := false
 	if capability := modelcontext.Capabilities(catalogModelKey); capability != nil {
 		catalogSupportsThinking = capability.SupportsThinking
@@ -439,11 +476,6 @@ func (service *Service) resolveProviderOutputBudget(modelID string, modelName st
 	// 任一成立即可（推理恒开型模型如 GLM-5.3 系列不依赖 effort 信号）。
 	effortResolved := normalizeRuntimeThinkingEffort(thinkingEffort)
 	thinkingEnabled := effortResolved != "disabled" && (effortResolved != "" || catalogSupportsThinking)
-	// catalog 硬上限对思考模型同样生效：超限请求由 recoverFromMaxTokensExceeded
-	// 在 400 后按中转站真实限制降级并按渠道持久化，这里不做例外。
-	if catalogMax > 0 && catalogMax < requestMaxTokens {
-		requestMaxTokens = catalogMax
-	}
 	// 思考模型预算抬升：思考 token 计入 max_tokens，协议安全默认值 4096 会被纯思考
 	// 耗尽（finish_reason=max_tokens、零可见输出）。仅当预算来自协议默认值（渠道未
 	// 显式配置，也未因 400 学习到更小限制）时，把预算抬到目录记载的该模型最大输出——
@@ -456,6 +488,10 @@ func (service *Service) resolveProviderOutputBudget(modelID string, modelName st
 	// 不随恢复次数放大；最终仍受下方 context-window clamp 收口。
 	if recoveryFloor > 0 && int64(recoveryFloor) > requestMaxTokens {
 		requestMaxTokens = int64(recoveryFloor)
+	}
+	// 自动续写也必须遵守模型输出上限，先完成所有预算抬升，再统一收紧。
+	if catalogMax > 0 && catalogMax < requestMaxTokens {
+		requestMaxTokens = catalogMax
 	}
 	if contextWindowTokens > 0 && estimatedPromptTokens > 0 {
 		remainingTokens = contextWindowTokens - estimatedPromptTokens
@@ -666,28 +702,33 @@ func (service *Service) runProviderStream(stream *ActiveStream, token uint64, ct
 		}
 	}
 	err := service.provider.StartStream(ctx, request, func(event modeladapter.ModelEvent) error {
-		markProviderAccepted()
 		command := streamCommand{
 			Kind: streamCommandProviderEvent,
 			Provider: &streamProviderEvent{
-				Token: token,
-				Event: event,
+				Token:      token,
+				Event:      event,
+				OnAccepted: markProviderAccepted,
 			},
+		}
+		if event.Kind == modeladapter.ModelEventKindProviderError {
+			command.Provider.OnAccepted = nil
 		}
 		if providerEventCanQueueAsync(event) {
 			return service.postStreamCommandAsync(stream, command)
 		}
 		return service.postStreamCommandWait(stream, command)
 	})
+	var onCompletedAccepted func()
 	if err == nil {
-		markProviderAccepted()
+		onCompletedAccepted = markProviderAccepted
 	}
 	if postErr := service.postStreamCommandWait(stream, streamCommand{
 		Kind: streamCommandProviderEvent,
 		Provider: &streamProviderEvent{
-			Token: token,
-			Done:  true,
-			Err:   err,
+			Token:      token,
+			Done:       true,
+			Err:        err,
+			OnAccepted: onCompletedAccepted,
 		},
 	}); postErr != nil && !errors.Is(postErr, errProviderLoopInterrupted) {
 		service.debug.LogProvider(context.Background(), request.RequestID, request.ConversationID, "provider_completion_post_error", map[string]any{
@@ -749,24 +790,14 @@ func (service *Service) syncCanonicalPressureForLargeWindows(conversation *Conve
 }
 
 func (service *Service) resolveContextWindowTokens(modelID string) uint32 {
-	if service == nil || service.resolver == nil {
-		return defaultResolvedContextWindowTokens
-	}
-	channel, err := service.resolver.SelectChannelForModel(context.Background(), strings.TrimSpace(modelID))
-	if err != nil || channel == nil || channel.ContextWindowTokens <= 0 {
-		return defaultResolvedContextWindowTokens
-	}
-	return clampInt64ToUint32(int64(channel.ContextWindowTokens))
+	return clampInt64ToUint32(int64(service.resolveModelContextBudget(modelID, "", 0, 0).EffectiveTokens))
 }
 
 func (service *Service) syncConversationContextWindowTokens(stream *ActiveStream, conversationID string, conversation *ConversationFile) (*ConversationFile, error) {
 	if stream == nil || conversation == nil {
 		return conversation, nil
 	}
-	stream.mu.Lock()
-	modelID := stream.ModelID
-	stream.mu.Unlock()
-	target := service.resolveContextWindowTokens(modelID)
+	target := clampInt64ToUint32(int64(service.resolveStreamContextBudget(stream).EffectiveTokens))
 	if target == 0 || conversation.TokenDetailsMaxTokens == target {
 		return conversation, nil
 	}
@@ -774,7 +805,7 @@ func (service *Service) syncConversationContextWindowTokens(stream *ActiveStream
 		if item == nil {
 			return nil
 		}
-		item.TokenDetailsMaxTokens = target
+		applyConversationContextBudget(item, target)
 		return nil
 	})
 }

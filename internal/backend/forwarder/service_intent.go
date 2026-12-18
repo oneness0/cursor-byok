@@ -7,6 +7,7 @@ import (
 	runtimecore "cursor/internal/backend/agent/core"
 	"cursor/internal/backend/delegation"
 	"cursor/internal/logger"
+	"cursor/internal/modelcontext"
 	"fmt"
 	"strings"
 	"time"
@@ -29,6 +30,10 @@ func (service *Service) decodeInboundIntent(requestID string, message *agentv1.A
 		conversationID := strings.TrimSpace(runRequest.GetConversationId())
 		if conversationID == "" {
 			return InboundIntent{}, fmt.Errorf("conversation_id is required in run_request")
+		}
+		intent.RequestedContextWindowTokens, err = parseRequestedContextWindowTokens(runRequest.GetRequestedModel())
+		if err != nil {
+			return InboundIntent{}, err
 		}
 		intent.ConversationID = conversationID
 		intent.ConversationState = runRequest.GetConversationState()
@@ -84,6 +89,10 @@ func (service *Service) decodeInboundIntent(requestID string, message *agentv1.A
 		if conversationID == "" {
 			return InboundIntent{}, fmt.Errorf("conversation_id is required in prewarm_request")
 		}
+		intent.RequestedContextWindowTokens, err = parseRequestedContextWindowTokens(prewarmRequest.GetRequestedModel())
+		if err != nil {
+			return InboundIntent{}, err
+		}
 		intent.Kind = "run"
 		intent.Prewarm = true
 		intent.StartsRun = true
@@ -131,6 +140,7 @@ func (service *Service) decodeInboundIntent(requestID string, message *agentv1.A
 					intent.ModelName = strings.TrimSpace(stream.ModelName)
 					intent.ThinkingEffort = strings.TrimSpace(stream.ThinkingEffort)
 					intent.MaxMode = stream.MaxMode
+					intent.RequestedContextWindowTokens = stream.RequestedContextWindowTokens
 					intent.SubagentModelOverrides = cloneSubagentModelOverrides(stream.SubagentModelOverrides)
 					intent.SelectedSubagentModels = cloneSelectedSubagentModels(stream.SelectedSubagentModels)
 					intent.SelectedSubagentModelDetails = cloneSelectedSubagentModelDetails(stream.SelectedSubagentModelDetails)
@@ -200,8 +210,15 @@ func (service *Service) shouldReuseActiveRun(intent InboundIntent) bool {
 	case TurnPhaseCanceled, TurnPhaseCompleted, TurnPhaseFailed:
 		return false
 	}
+	if intent.RequestedContextWindowTokens > 0 && intent.RequestedContextWindowTokens != stream.RequestedContextWindowTokens {
+		return false
+	}
 	// 用户切换模型后发送新 run_request 时，不应复用旧 stream（旧模型）。
-	if requestedModel := strings.TrimSpace(intent.ModelID); requestedModel != "" {
+	requestedModel := strings.TrimSpace(intent.ModelID)
+	if intent.ClientMessage != nil && extractRequestedModelID(intent.ClientMessage) == "" {
+		requestedModel = ""
+	}
+	if requestedModel != "" {
 		if currentModel := strings.TrimSpace(stream.ModelID); currentModel != "" && requestedModel != currentModel {
 			return false
 		}
@@ -314,6 +331,10 @@ func (service *Service) handleRunIntent(intent InboundIntent) error {
 	stream.ThinkingEffort = strings.TrimSpace(intent.ThinkingEffort)
 	stream.CustomSystemPrompt = strings.TrimSpace(intent.CustomSystemPrompt)
 	stream.MaxMode = intent.MaxMode
+	stream.RequestedContextWindowTokens = intent.RequestedContextWindowTokens
+	stream.ContextBudgetCeilingTokens = 0
+	stream.ContextBudgetRetryCount = 0
+	stream.ContextBudgetRetryReserveTokens = 0
 	stream.SubagentModelOverrides = cloneSubagentModelOverrides(intent.SubagentModelOverrides)
 	stream.SelectedSubagentModels = cloneSelectedSubagentModels(intent.SelectedSubagentModels)
 	stream.SelectedSubagentModelDetails = cloneSelectedSubagentModelDetails(intent.SelectedSubagentModelDetails)
@@ -957,12 +978,35 @@ func extractRuntimeThinkingEffortFromRequestedModel(model *agentv1.RequestedMode
 		if effort := normalizeRuntimeThinkingEffort(parameter.GetValue()); effort != "" {
 			return effort
 		}
+		// 参数 ID 已显式声明为 effort：值可能是渠道自定义思考档位（AvailableModels
+		// 会原样下发 customThinkingEfforts 配置的档位），token 校验通过即保留，
+		// 由 router 按渠道配置决定是否采用。
+		if effort := customRuntimeThinkingEffortToken(parameter.GetValue()); effort != "" {
+			return effort
+		}
 	}
 	if model.GetIsVariantStringRepresentation() {
 		if _, effort := splitRuntimeThinkingEffortVariantString(model.GetModelId()); effort != "" {
 			return effort
 		}
 		return normalizeRuntimeThinkingEffort(model.GetModelId())
+	}
+	return ""
+}
+
+// customRuntimeThinkingEffortToken 校验并返回可信的自定义思考档位 token：与渠道
+// customThinkingEfforts 的形态约束一致（字母数字开头、可含 - 与 _、1~32 位小写）。
+// 额外要求长度 ≥2 且至少含一个字母，避免 "gpt:5" 这类 modelID 子串在变体串拆分时
+// 被误判为档位。
+func customRuntimeThinkingEffortToken(raw string) string {
+	token := modelcontext.NormalizeCustomThinkingEffort(raw)
+	if token == "" || len(token) < 2 {
+		return ""
+	}
+	for _, r := range token {
+		if r >= 'a' && r <= 'z' {
+			return token
+		}
 	}
 	return ""
 }
@@ -1015,7 +1059,7 @@ func normalizeRuntimeThinkingEffort(raw string) string {
 	}
 }
 
-func splitRuntimeThinkingEffortVariantString(raw string) (string, string) {
+func splitLegacyRuntimeThinkingEffortVariantString(raw string) (string, string) {
 	text := strings.TrimSpace(raw)
 	if text == "" {
 		return "", ""
@@ -1029,6 +1073,11 @@ func splitRuntimeThinkingEffortVariantString(raw string) (string, string) {
 	}
 	modelID := strings.TrimSpace(text[:index])
 	effort := normalizeRuntimeThinkingEffort(text[index+1:])
+	if effort == "" {
+		// 变体串后缀是自定义档位（channelID:custom）时同样拆分，保证自定义档位
+		// 在变体（exploded）客户端上可选中回传。
+		effort = customRuntimeThinkingEffortToken(text[index+1:])
+	}
 	if modelID == "" || effort == "" {
 		return "", ""
 	}

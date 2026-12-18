@@ -8,6 +8,7 @@ import (
 
 	"cursor/gen/agentv1"
 	modeladapter "cursor/internal/backend/agent/model"
+	"cursor/internal/cursor"
 	"cursor/internal/logger"
 )
 
@@ -34,7 +35,7 @@ func (service *Service) bootstrapRuntimeConversation(intent InboundIntent) (*Con
 	if service == nil {
 		return nil, agentv1.AgentMode_AGENT_MODE_AGENT, 0, nil, fmt.Errorf("forwarder service is nil")
 	}
-	contextWindowTokens := service.resolveContextWindowTokens(intent.ModelID)
+	contextWindowTokens := clampInt64ToUint32(int64(service.resolveModelContextBudget(intent.ModelID, intent.ModelName, intent.RequestedContextWindowTokens, 0).EffectiveTokens))
 	var conversation *ConversationFile
 	var err error
 	if service.store != nil {
@@ -85,7 +86,7 @@ func (service *Service) bootstrapRuntimeConversation(intent InboundIntent) (*Con
 		conversation.MCPToolsInitialized = true
 	}
 	if contextWindowTokens > 0 {
-		conversation.TokenDetailsMaxTokens = contextWindowTokens
+		applyConversationContextBudget(conversation, contextWindowTokens)
 	} else if conversation.TokenDetailsMaxTokens == 0 {
 		conversation.TokenDetailsMaxTokens = projectedConversationMaxTokens
 	}
@@ -140,6 +141,9 @@ func (service *Service) syncConversationRecord(conversationID string, conversati
 		item.Mode = conversation.Mode
 		item.TokenDetailsUsedTokens = conversation.TokenDetailsUsedTokens
 		item.TokenDetailsMaxTokens = conversation.TokenDetailsMaxTokens
+		item.TokenDetailsUsageView = conversation.TokenDetailsUsageView
+		item.UsageAnchorTokens = conversation.UsageAnchorTokens
+		item.UsageAnchorMessageCount = conversation.UsageAnchorMessageCount
 		item.AutoCompactionPending = conversation.AutoCompactionPending
 		item.AutoCompactionPromptTokens = conversation.AutoCompactionPromptTokens
 		item.AutoCompactionReserveTokens = conversation.AutoCompactionReserveTokens
@@ -183,14 +187,14 @@ func (service *Service) syncSummarySnapshot(stream *ActiveStream, conversation *
 	return service.syncConversationRecord(conversation.ConversationID, conversation)
 }
 
-// emitTurnSummary 在单个 turn 完成时向 RunSSE 流注入会话摘要事件
-// （SummaryStarted → Summary → SummaryCompleted），与官方控制面行为对齐：
-// Cursor 客户端左侧会话列表的标题摘要（latestConversationSummary.summary.summary）
-// 正是消费 RunSSE 流里的 SummaryUpdate 事件得到的。此前本项目只在触发上下文压缩
-// （compaction）时才发送摘要事件，普通 turn 完成后客户端拿不到摘要，左侧显示
-// "No summary available"。同一 turn 多次 provider pass 只发一次（SummaryEmittedTurn 去重）。
+// emitTurnSummary 为旧版 Cursor 的侧栏生成每轮摘要。
 func (service *Service) emitTurnSummary(stream *ActiveStream, requestID string, modelCallID string) error {
 	if service == nil || stream == nil || strings.TrimSpace(requestID) == "" || strings.TrimSpace(modelCallID) == "" {
+		return nil
+	}
+	// Grok Build 用 NameTab 生成标题，摘要事件会在正文下方显示为上下文压缩提示。
+	// 实际压缩由 compaction.go 单独发送通知。
+	if cursor.HasGrokBuildProfile() {
 		return nil
 	}
 	stream.mu.Lock()

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"cursor/internal/historymetrics"
 	"cursor/internal/logger"
 )
 
@@ -25,6 +26,8 @@ const (
 	// 防抖批量写入配置
 	usageWriteDebounceMs = 2000 // 2秒内的写入合并为一次
 	usageWriteMaxBatch   = 50   // 或累积50个事件立即写入
+	// 磁盘持续故障时 pending 的硬上限：溢出丢最旧的一半，防止无界增长拖垮内存。
+	usagePendingEventsHardLimit = 10_000
 )
 
 type UsageFileStore struct {
@@ -71,6 +74,7 @@ type usageFileDaily struct {
 }
 
 type usageFileEvent struct {
+	SpendCleared     bool      `json:"spend_cleared,omitempty"`
 	EventID          string    `json:"event_id"`
 	Kind             string    `json:"kind,omitempty"`
 	Status           string    `json:"status,omitempty"`
@@ -141,7 +145,23 @@ func (store *UsageFileStore) UpsertEvent(event usageFileEvent) error {
 	store.mu.Lock()
 	defer store.mu.Unlock()
 
+	// 同一 EventID 只保留最后一次写入，并移到队尾，避免重复占用批量额度。
+	for index, pending := range store.pendingEvents {
+		if pending.EventID == event.EventID {
+			copy(store.pendingEvents[index:], store.pendingEvents[index+1:])
+			store.pendingEvents = store.pendingEvents[:len(store.pendingEvents)-1]
+			break
+		}
+	}
 	store.pendingEvents = append(store.pendingEvents, event)
+
+	// 磁盘持续故障时 pending 无上界增长会拖垮内存：超过硬上限丢最旧的一半并告警。
+	// 正常路径防抖 2s / 批量上限都会及时清空，永远到不了这里。
+	if len(store.pendingEvents) >= usagePendingEventsHardLimit {
+		dropped := len(store.pendingEvents) - usagePendingEventsHardLimit/2
+		logger.Errorf("forwarder usage pending overflow, dropping oldest events path=%s dropped=%d", store.path, dropped)
+		store.pendingEvents = append(make([]usageFileEvent, 0, usagePendingEventsHardLimit), store.pendingEvents[dropped:]...)
+	}
 
 	// 达到批量上限立即写入
 	if len(store.pendingEvents) >= usageWriteMaxBatch {
@@ -163,16 +183,51 @@ func (store *UsageFileStore) UpsertEvent(event usageFileEvent) error {
 	return nil
 }
 
+// Flush 把防抖窗口内尚未落盘的 pending 事件立即写入磁盘，供服务关闭时调用。
+// 失败时事件回填 pending 并返回错误（与防抖路径一致，不静默丢弃）。
+func (store *UsageFileStore) Flush() error {
+	if store == nil || strings.TrimSpace(store.path) == "" {
+		return nil
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if store.debounceTimer != nil {
+		store.debounceTimer.Stop()
+		store.debounceTimer = nil
+	}
+	return store.flushPendingEventsLocked()
+}
+
 // flushPendingEventsLocked 批量写入所有 pending 事件（调用方必须已持有 store.mu）。
 // 事件在写盘成功后才真正出队：锁竞争/磁盘抖动等任一步失败时回填 pending 并重挂
 // 防抖定时器重试，避免整批 token/花费统计被静默丢弃（防抖回调本身只打日志）。
 func (store *UsageFileStore) flushPendingEventsLocked() error {
-	if len(store.pendingEvents) == 0 {
+	return store.saveUsageLocked(nil)
+}
+
+// ClearProviderSpend 只重置站点汇总，已入队的调用也在本次原子写入中处理。
+func (store *UsageFileStore) ClearProviderSpend(scope historymetrics.ProviderSpendScope) error {
+	if err := scope.Validate(); err != nil {
+		return err
+	}
+	if store == nil || store.path == "" {
+		return errors.New("用量存储不可用")
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	return store.saveUsageLocked(&scope)
+}
+
+func (store *UsageFileStore) saveUsageLocked(clear *historymetrics.ProviderSpendScope) error {
+	if len(store.pendingEvents) == 0 && clear == nil {
 		return nil
 	}
 
 	events := store.pendingEvents
 	restoreOnFailure := func() {
+		if len(events) == 0 {
+			return
+		}
 		store.pendingEvents = events
 		if store.debounceTimer != nil {
 			store.debounceTimer.Stop()
@@ -210,6 +265,8 @@ func (store *UsageFileStore) flushPendingEventsLocked() error {
 	for _, event := range events {
 		oldEvent, found := doc.EventIndex[event.EventID]
 		if found {
+			// 同一调用在结算时可能补写 token，沿用原先的清除标记。
+			event.SpendCleared = oldEvent.SpendCleared
 			applyUsageFileDelta(&doc, oldEvent.At, negateUsageFileDelta(usageFileEventDelta(oldEvent)))
 		}
 		applyUsageFileDelta(&doc, event.At, usageFileEventDelta(event))
@@ -224,6 +281,19 @@ func (store *UsageFileStore) flushPendingEventsLocked() error {
 		doc.EventIndex[event.EventID] = event
 	}
 
+	if clear != nil {
+		changed := false
+		for i := range doc.RecentEvents {
+			e := &doc.RecentEvents[i]
+			if !e.SpendCleared && historymetrics.IsProviderCall(e.Kind) && clear.Matches(e.At, e.GroupName, e.BaseURL, e.Provider) {
+				e.SpendCleared = true
+				changed = true
+			}
+		}
+		if !changed && len(events) == 0 {
+			return nil
+		}
+	}
 	doc.UpdatedAt = time.Now().UTC()
 	if err := writeJSONFileAtomic(store.path, doc); err != nil {
 		restoreOnFailure()
@@ -271,31 +341,29 @@ func (store *UsageFileStore) LookupEvent(needle string) (usageFileEvent, bool, e
 	if store == nil || strings.TrimSpace(store.path) == "" {
 		return usageFileEvent{}, false, nil
 	}
-	// 合并防抖窗口内尚未落盘的 pending 事件：RecordEvent 走 2 秒防抖，
-	// 紧随其后的 Lookup（如 turn 收口聚合本回合用量）只读磁盘会确定性漏掉
-	// 刚记录的 provider_call，聚合结果恒为 0。
-	store.mu.Lock()
-	pending := append([]usageFileEvent(nil), store.pendingEvents...)
-	store.mu.Unlock()
-	doc, err := readUsageFileDocument(store.path)
-	if err != nil {
-		return usageFileEvent{}, false, err
-	}
 	trimmed := strings.TrimSpace(needle)
 	if trimmed == "" {
 		return usageFileEvent{}, false, nil
 	}
+	// 读盘与 pending 合并必须处于同一锁窗口：否则旧 pending 快照可能
+	// 覆盖快照后已更新并落盘的新值。Flush/Upsert/Reset 均使用此锁。
+	store.mu.Lock()
+	doc, err := readUsageFileDocument(store.path)
+	if err != nil {
+		store.mu.Unlock()
+		return usageFileEvent{}, false, err
+	}
+	events := doc.EventIndex
+	if events == nil {
+		events = buildUsageEventIndex(doc.RecentEvents)
+	}
+	for _, event := range store.pendingEvents {
+		events[event.EventID] = event
+	}
+	store.mu.Unlock()
+
 	var aggregate usageFileEvent
 	found := false
-	events := doc.EventIndex
-	if len(events) == 0 {
-		events = make(map[string]usageFileEvent, len(doc.RecentEvents))
-		for _, event := range doc.RecentEvents {
-			if eventID := strings.TrimSpace(event.EventID); eventID != "" {
-				events[eventID] = event
-			}
-		}
-	}
 	matchAggregate := func(event usageFileEvent) {
 		eventID := strings.TrimSpace(event.EventID)
 		if eventID != trimmed && !strings.HasPrefix(eventID, trimmed+"::") {
@@ -316,9 +384,6 @@ func (store *UsageFileStore) LookupEvent(needle string) (usageFileEvent, bool, e
 		aggregate.UsagePresent = aggregate.UsagePresent || event.UsagePresent
 	}
 	for _, event := range events {
-		matchAggregate(event)
-	}
-	for _, event := range pending {
 		matchAggregate(event)
 	}
 	if found {

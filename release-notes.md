@@ -1,26 +1,29 @@
-## v1.0.12
+## v1.0.29
 
-### 修复
+### Grok Build
 
-- **拉取模型失败不再一律显示「服务发生异常」**：错误文本现在保留底层网络原因与 HTTP 状态码，前端同步补齐中文网络措辞识别。此前本地代理未启动、密钥无权限这类常见故障，在「拉取模型」页只会看到笼统的兜底文案，无法定位问题。
-- **密钥错误现在能被正确识别**：模型列表接口返回 401/403 时，页面显示「密钥无效或暂无可用额度」而非「服务发生异常」。
+- 适配 Grok Build 3.34.14 的原生对话、流式响应、工具回传和取消重试。支持本地模型与官方配套服务协同使用。
+- Windows x64 和 ARM64 优先使用客户端原生模型菜单。遇到锁定入口时，可在输入框旁使用支持搜索的双层本地菜单。
+- 支持原账号与本地资料切换，分别保存默认模型。两种资料沿用客户端官方登录，实际订阅和服务权限由原账号决定。
 
-### 优化
+### 自动配置
 
-- **拉取模型失败原因可直接看到**：错误横幅在友好提示后附带脱敏的技术原因（如 `dial tcp 127.0.0.1:7890: connect: connection refused`，可直接看出是本地代理端口不通），凭证与查询串参数一律抹除，不泄露密钥。
-- **应用日志记录拉取失败明细**：每个模型目录候选地址的失败原因（网络错误 / HTTP 状态 / 响应解析失败）都会写入 `logs/app.log`，日志中的候选地址已去掉查询串与 userinfo。
+- 补充 GPT-6.3 Astra、GPT-6.2 Sol / Astra、GPT-6.1 Terra、Claude Fable / Mythos 5.2、Gemini 4、Qwen3.8 Max 等型号，识别 DeepSeek Flash 新旧名称和 Grok Build 的模型前缀。
+- 校正上下文、最大输出、视觉能力、推理档位和参考价格。已设置的较小上下文窗口会保留。[查看模型参数与来源](https://github.com/Sakana-yuyu/cursor-byok/blob/v1.0.29/docs/model-catalog-2026-12.md)
 
-> **Windows 用户注意**：安装时若被 SmartScreen 拦截，点击「更多信息」->「仍要运行」即可。
+### 统计与站点消耗
+
+- 修复 Grok Build 原生对话漏计。工具回传和重试共用一轮，预热、总结和子代理调用不单独计数。
+- 首页「全部」使用累计轮次，自定义日期按本地自然日统计。可识别的旧版记录只读估算，历史文件保持原样。
+- 支持按站点、时间范围或全部清除站点消耗，保留站点余额、轮次和请求明细。清除后无法撤销。
+
+升级前请保存工作，等任务结束后正常退出 Grok Build 和旧助手，避免两个版本同时占用本地代理端口。
 
 ### 下载哪个文件？（按系统选择）
 
-> 名字里的 x64 / x32 / arm64 表示 CPU 架构，认准自己系统的类型下载即可。
-
-- **Windows 64 位（绝大多数 Windows 电脑）**：下载 `cursor-byok-1.0.12-windows-x64-installer.exe`（安装版，推荐）或 `cursor-byok-1.0.12-windows-x64.zip`（绿色版）
-- **Windows ARM64（骁龙/麒麟等 ARM 处理器的 Windows 电脑）**：下载 `cursor-byok-1.0.12-windows-arm64-installer.exe` 或 `cursor-byok-1.0.12-windows-arm64.zip`
-- **Windows 32 位（很老的低配电脑才需要）**：下载 `cursor-byok-1.0.12-windows-x32-installer.exe` 或 `cursor-byok-1.0.12-windows-x32.zip`
-- **macOS Apple Silicon（M1/M2/M3/M4 芯片）**：下载 `cursor-byok-1.0.12-macos-arm64.dmg` 或 `cursor-byok-1.0.12-macos-arm64.tar.gz`
-- **macOS Intel**：下载 `cursor-byok-1.0.12-macos-x64.dmg` 或 `cursor-byok-1.0.12-macos-x64.tar.gz`
-- **Linux 64 位**：下载 `cursor-byok-1.0.12-linux-x64.tar.gz`
-
-Windows 系统类型可在「设置 → 系统 → 关于 → 系统类型」查看；macOS 在「关于本机」查看芯片或处理器。
+- **Windows 64 位**　`cursor-byok-1.0.29-windows-x64-installer.exe`（安装版）或 `cursor-byok-1.0.29-windows-x64.zip`（绿色版）
+- **Windows ARM64**　`cursor-byok-1.0.29-windows-arm64-installer.exe` 或 `cursor-byok-1.0.29-windows-arm64.zip`
+- **Windows 32 位**　`cursor-byok-1.0.29-windows-x32-installer.exe` 或 `cursor-byok-1.0.29-windows-x32.zip`
+- **macOS Apple Silicon**　`cursor-byok-1.0.29-macos-arm64.dmg` 或 `cursor-byok-1.0.29-macos-arm64.tar.gz`
+- **macOS Intel**　`cursor-byok-1.0.29-macos-x64.dmg` 或 `cursor-byok-1.0.29-macos-x64.tar.gz`
+- **Linux 64 位**　`cursor-byok-1.0.29-linux-x64.tar.gz`

@@ -1,18 +1,23 @@
 <script setup>
 import SettingsRow from "@/components/settings/SettingsRow.vue";
+import GrokBuildModelSelect from "@/components/GrokBuildModelSelect.vue";
+import GrokBuildProfileSwitch from "@/components/GrokBuildProfileSwitch.vue";
 import SettingsSection from "@/components/settings/SettingsSection.vue";
 import Button from "@/components/ui/Button.vue";
 import Input from "@/components/ui/Input.vue";
 import Select from "@/components/ui/Select.vue";
+import Switch from "@/components/ui/Switch.vue";
 import { useMessage } from "@/composables/useMessage";
 import {
   ROUTE_MODE_OPTIONS,
   COMPUTER_USE_MODE_OPTIONS,
   appState,
   getCursorManualPath,
-  persistUserConfig,
+  saveAutoMatchContextWindow,
   saveRoutingMode,
+  saveGrokBuildMode,
   saveComputerUse,
+  saveExternalAPI,
   setCursorManualPath,
   toUserError,
 } from "@/state/appState";
@@ -34,9 +39,29 @@ const router = useRouter();
 const message = useMessage();
 
 const routeModeDraft = ref(appState.routingMode);
+const grokBuildState = reactive({ busy: false, error: "", retry: null });
+const grokBuildOptions = [
+  { value: "native", label: "本地模型" },
+  { value: "connected", label: "本地模型 + 官方服务" },
+  { value: "compat", label: "兼容模式" },
+];
+const grokBuildDescription = computed(() => {
+  if (appState.grokBuildMode === "compat") return "保留新版窗口，改用兼容对话协议。切换后请重启 Grok Build。";
+  return "自选模型由助手调用，账号和订阅状态由官方提供。启用官方服务后，补全、审查、语音、云端任务和协作等功能可能发送工作区数据并使用官方额度。切换后请重启 Grok Build。";
+});
 const manualPath = ref("");
 const detectedPath = ref("");
 const terminalEnvironment = ref(null);
+
+const externalAPIDraft = reactive({
+  enabled: Boolean(appState.externalAPI?.enabled),
+  apiKey: String(appState.externalAPI?.apiKey || ""),
+});
+const externalAPIState = reactive({ busy: false, error: "", retry: null });
+const externalAPIEndpoint = computed(() => {
+  const listenAddr = String(appState.configBackendListenAddr || "127.0.0.1:18090").trim();
+  return `http://${listenAddr}/byok/v1`;
+});
 
 const routeModeState = reactive({
   busy: false,
@@ -102,6 +127,17 @@ const routeModeBusy = computed(() => routeModeState.busy || appState.configSavin
 const manualPathBusy = computed(() => manualPathState.busy || manualPathState.queued);
 
 watch(
+  () => appState.externalAPI,
+  (value) => {
+    if (!externalAPIState.busy) {
+      externalAPIDraft.enabled = Boolean(value?.enabled);
+      externalAPIDraft.apiKey = String(value?.apiKey || "");
+    }
+  },
+  { deep: true },
+);
+
+watch(
   () => appState.routingMode,
   (value) => {
     if (!routeModeState.busy) {
@@ -114,6 +150,54 @@ watch(
 function retryState(state) {
   if (typeof state.retry === "function") {
     void state.retry();
+  }
+}
+
+async function saveExternalAPISettings() {
+  externalAPIState.error = "";
+  externalAPIState.busy = true;
+  externalAPIState.retry = () => saveExternalAPISettings();
+  try {
+    await props.autosave.run("cursor-service.external-api", async () => {
+      const result = await saveExternalAPI({
+        enabled: externalAPIDraft.enabled,
+        apiKey: externalAPIDraft.apiKey,
+      });
+      if (!result?.ok) {
+        throw new Error(result?.error || "保存 External API 配置失败");
+      }
+    });
+  } catch (error) {
+    externalAPIState.error = toUserError(error);
+  } finally {
+    externalAPIState.busy = false;
+  }
+}
+
+function handleExternalAPIEnabledChange(enabled) {
+  externalAPIDraft.enabled = Boolean(enabled);
+  if (externalAPIDraft.enabled && !externalAPIDraft.apiKey.trim()) {
+    externalAPIDraft.enabled = false;
+    externalAPIState.error = "启用前请填写本机 API Key";
+    return;
+  }
+  void saveExternalAPISettings();
+}
+
+function generateExternalAPIKey() {
+  if (globalThis.crypto?.randomUUID) {
+    externalAPIDraft.apiKey = `cbk_${globalThis.crypto.randomUUID().replaceAll("-", "")}`;
+  } else {
+    externalAPIDraft.apiKey = `cbk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`;
+  }
+}
+
+async function copyExternalAPIEndpoint() {
+  try {
+    await navigator.clipboard.writeText(externalAPIEndpoint.value);
+    message.success("接口地址已复制");
+  } catch (_error) {
+    message.error("复制失败，请手动选择接口地址");
   }
 }
 
@@ -136,6 +220,22 @@ async function saveRouteMode(value) {
     routeModeState.error = toUserError(error);
   } finally {
     routeModeState.busy = false;
+  }
+}
+
+async function changeGrokBuildMode(value) {
+  grokBuildState.busy = true;
+  grokBuildState.error = "";
+  grokBuildState.retry = () => changeGrokBuildMode(value);
+  try {
+    await props.autosave.run("cursor-service.grok-build", async () => {
+      const result = await saveGrokBuildMode(value);
+      if (!result?.ok) throw new Error(result?.error || "切换失败");
+    });
+  } catch (error) {
+    grokBuildState.error = toUserError(error);
+  } finally {
+    grokBuildState.busy = false;
   }
 }
 
@@ -322,7 +422,7 @@ async function handleContextMatchEnabledChange(enabled) {
   contextMatchState.retry = () => handleContextMatchEnabledChange(nextValue);
   try {
     await props.autosave.run("cursor-service.context-match-enabled", async () => {
-      const result = await persistUserConfig();
+      const result = await saveAutoMatchContextWindow(nextValue);
       if (!result?.ok) {
         throw new Error(result?.error || "保存失败");
       }
@@ -552,6 +652,39 @@ onUnmounted(() => {
         </div>
       </SettingsRow>
 
+      <GrokBuildProfileSwitch
+        v-if="routeModeDraft === 'local'"
+        :disabled="routeModeBusy || grokBuildState.busy"
+        class="border-b border-[#343434] py-4"
+      />
+      <SettingsRow
+        v-if="routeModeDraft === 'local' && appState.grokBuildProfile !== 'local'"
+        label="Grok Build 接入方式"
+        :description="grokBuildDescription"
+        :busy="grokBuildState.busy"
+        :error="grokBuildState.error"
+        @retry="retryState(grokBuildState)"
+      >
+        <div class="w-[220px] max-w-full">
+          <Select
+            :model-value="appState.grokBuildMode"
+            :options="grokBuildOptions"
+            aria-label="Grok Build 接入方式"
+            :disabled="routeModeBusy || grokBuildState.busy"
+            @change="changeGrokBuildMode"
+          />
+        </div>
+      </SettingsRow>
+
+      <SettingsRow
+        v-if="routeModeDraft === 'local'"
+        label="Grok Build 本地模型"
+        :description="appState.grokBuildProfile === 'local' || appState.grokBuildChatPicker
+          ? '从助手启动 Grok Build，点击输入框右下角的模型名。原生菜单锁定时，Windows 版会在原位置提供可搜索的本地菜单。'
+          : '新一轮对话使用所选模型。客户端可能仍显示官方名称。'"
+      >
+        <GrokBuildModelSelect :disabled="routeModeBusy || grokBuildState.busy" />
+      </SettingsRow>
       <SettingsRow
         label="ComputerUse 执行模式"
         description="控制 AI 的屏幕操作工具由谁执行。桌面模式操作真实屏幕；浏览器模式驱动 headless 浏览器，适合前端 UI 验证。"
@@ -624,6 +757,61 @@ onUnmounted(() => {
           >
             一键配对
           </Button>
+        </div>
+      </SettingsRow>
+    </SettingsSection>
+
+    <SettingsSection title="本机 External API" description="对本机应用提供 OpenAI Chat/Responses 与 Anthropic Messages 原生转发。默认关闭，只监听本机请求并复用已配置模型通道。">
+      <SettingsRow
+        label="启用接口"
+        description="调用方使用 Authorization: Bearer 或 x-api-key 传入这里的密钥。"
+        :busy="externalAPIState.busy"
+        :error="externalAPIState.error"
+        @retry="retryState(externalAPIState)"
+      >
+        <Switch
+          compact
+          label=""
+          :enabled="externalAPIDraft.enabled"
+          :busy="externalAPIState.busy"
+          :disabled="externalAPIState.busy"
+          aria-label="启用本机 External API"
+          @change="handleExternalAPIEnabledChange"
+        />
+      </SettingsRow>
+
+      <SettingsRow
+        label="本机 API Key"
+        description="只写入后端用户配置，不写入浏览器缓存；修改后点击保存。"
+        :busy="externalAPIState.busy"
+        :error="externalAPIState.error"
+        @retry="retryState(externalAPIState)"
+      >
+        <div class="w-full max-w-[460px] space-y-2">
+          <Input
+            v-model="externalAPIDraft.apiKey"
+            type="password"
+            allow-visibility-toggle
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="例如 cbk_..."
+            :disabled="externalAPIState.busy"
+            aria-label="本机 External API Key"
+          />
+          <div class="flex flex-wrap justify-end gap-2">
+            <Button variant="default" :disabled="externalAPIState.busy" @click="generateExternalAPIKey">生成随机 Key</Button>
+            <Button variant="primary" :disabled="externalAPIState.busy || (externalAPIDraft.enabled && !externalAPIDraft.apiKey.trim())" @click="saveExternalAPISettings">保存 External API</Button>
+          </div>
+        </div>
+      </SettingsRow>
+
+      <SettingsRow
+        label="接口地址"
+        description="模型 ID 来自上方模型配置的分组/模型名；协议必须与模型通道匹配。"
+      >
+        <div class="flex w-full max-w-[460px] items-center gap-2">
+          <Input :model-value="externalAPIEndpoint" readonly aria-label="External API 接口地址" />
+          <Button variant="default" @click="copyExternalAPIEndpoint">复制</Button>
         </div>
       </SettingsRow>
     </SettingsSection>

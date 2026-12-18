@@ -243,7 +243,7 @@ func InjectCursorUserInfo(email, token string) error {
 	// 注入前备份官方账号状态（仅在备份不存在时抓取一次），
 	// 供停止服务/直连模式时 RestoreCursorUserInfo 恢复。
 	if err := backupCursorAuthState(stateDBPath, token, email); err != nil {
-		logger.Errorf("backupCursorAuthState failed: %v", err)
+		return fmt.Errorf("备份 Cursor 登录态失败，未注入本地账号: %w", err)
 	}
 
 	values := buildCursorAuthStateValues(email, token)
@@ -251,14 +251,7 @@ func InjectCursorUserInfo(email, token string) error {
 		return fmt.Errorf("同步 Cursor 状态库失败 path=%s: %w", stateDBPath, err)
 	}
 
-	logger.Infof(
-		"injectCursorUserInfo synced path=%s email=%s membership=%s subscription=%s disabled_statsig_gates=%s",
-		stateDBPath,
-		values["cursorAuth/cachedEmail"],
-		values["cursorAuth/stripeMembershipType"],
-		values["cursorAuth/stripeSubscriptionStatus"],
-		strings.Join(cursorStateDisabledStatsigGates, ","),
-	)
+	logger.Infof("injectCursorUserInfo synced")
 	return nil
 }
 
@@ -428,23 +421,29 @@ func backupCursorAuthState(stateDBPath, injectedToken, injectedEmail string) err
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
-	rows, err := db.Query("SELECT key, value FROM ItemTable WHERE key LIKE 'cursorAuth/%'")
-	if err != nil {
+	var tables int
+	if err := db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'ItemTable'").Scan(&tables); err != nil {
 		return err
 	}
 	existing := map[string]string{}
-	for rows.Next() {
-		var key string
-		var value []byte
-		if err := rows.Scan(&key, &value); err != nil {
-			rows.Close()
+	if tables > 0 {
+		rows, err := db.Query("SELECT key, value FROM ItemTable WHERE key LIKE 'cursorAuth/%'")
+		if err != nil {
 			return err
 		}
-		existing[key] = string(value)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
+		for rows.Next() {
+			var key string
+			var value []byte
+			if err := rows.Scan(&key, &value); err != nil {
+				rows.Close()
+				return err
+			}
+			existing[key] = string(value)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
 	}
 
 	backup := map[string]any{}
@@ -464,10 +463,10 @@ func backupCursorAuthState(stateDBPath, injectedToken, injectedEmail string) err
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(backupPath, append(encoded, '\n'), 0o600); err != nil {
+	if err := atomicHostWrite(backupPath, append(encoded, '\n'), 0o600); err != nil {
 		return err
 	}
-	logger.Infof("backupCursorAuthState saved path=%s accessToken=%s cachedEmail=%s", backupPath, maskAuthToken(backup["cursorAuth/accessToken"]), backup["cursorAuth/cachedEmail"])
+	logger.Infof("backupCursorAuthState saved")
 	return nil
 }
 
@@ -510,20 +509,12 @@ func cursorAuthChangedSinceBackup(stateDBPath string, backup map[string]any, inj
 	return changed, nil
 }
 
-// maskAuthToken 脱敏备份日志中的 token：只输出长度与首 4 位，避免完整 token 落盘日志。
-func maskAuthToken(raw any) string {
-	s, _ := raw.(string)
-	if strings.TrimSpace(s) == "" {
-		return "<empty>"
-	}
-	if len(s) <= 8 {
-		return fmt.Sprintf("<len=%d>", len(s))
-	}
-	return fmt.Sprintf("<len=%d prefix=%s>", len(s), s[:4])
-}
-
 // restoreCursorAuthStateDB 把指定键写回 state.vscdb（values），并删除 removes 中的键。
 func restoreCursorAuthStateDB(path string, values map[string]string, removes []string) error {
+	return restoreCursorAuthStateDBIfOwned(path, values, removes, "")
+}
+
+func restoreCursorAuthStateDBIfOwned(path string, values map[string]string, removes []string, expectedToken string) error {
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		return err
@@ -547,6 +538,26 @@ func restoreCursorAuthStateDB(path string, values map[string]string, removes []s
 			_ = tx.Rollback()
 		}
 	}()
+	if expectedToken != "" {
+		var tables int
+		if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'ItemTable'").Scan(&tables); err != nil {
+			return err
+		}
+		if tables == 0 {
+			return nil
+		}
+		var current string
+		err := tx.QueryRowContext(ctx, "SELECT value FROM ItemTable WHERE key = ?", "cursorAuth/accessToken").Scan(&current)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if current != expectedToken {
+			return nil
+		}
+	}
 	for key, value := range values {
 		if _, err := tx.ExecContext(ctx, "INSERT OR REPLACE INTO ItemTable(key, value) VALUES(?, ?)", key, value); err != nil {
 			return err
@@ -561,7 +572,26 @@ func restoreCursorAuthStateDB(path string, values map[string]string, removes []s
 		return err
 	}
 	committed = true
+	logger.Infof("restoreCursorUserInfo committed restored=%d", len(values))
 	return nil
+}
+
+// RestoreInjectedCursorUserInfo leaves an untouched or newly signed-in account alone.
+// This guard also permits recovery after a process restart without an in-memory flag.
+func RestoreInjectedCursorUserInfo(injectedToken string) error {
+	if strings.TrimSpace(injectedToken) == "" {
+		return errors.New("本地账号标识为空，未修改 Cursor 登录态")
+	}
+	return restoreCursorUserInfo(injectedToken, false)
+}
+
+// RestoreSavedGrokBuildAccount 仅处理旧版占位账号。没有有效备份时不清理登录，
+// 数据库事务内会再次确认当前登录仍属于助手，用户主动退出或换号后不会重新登录。
+func RestoreSavedGrokBuildAccount(injectedToken string) error {
+	if strings.TrimSpace(injectedToken) == "" {
+		return errors.New("本地账号标识为空，未修改登录状态")
+	}
+	return restoreCursorUserInfo(injectedToken, true)
 }
 
 // RestoreCursorUserInfo 恢复 Cursor 官方登录态：
@@ -571,6 +601,10 @@ func restoreCursorAuthStateDB(path string, values map[string]string, removes []s
 //
 // 供停止服务/退出/直连模式调用，确保本地模拟账号不会残留到官方连接。
 func RestoreCursorUserInfo() error {
+	return restoreCursorUserInfo("", false)
+}
+
+func restoreCursorUserInfo(expectedToken string, requireBackup bool) error {
 	stateDBPath, err := resolveCursorStateDBPath()
 	if err != nil {
 		return err
@@ -591,13 +625,25 @@ func RestoreCursorUserInfo() error {
 	case err == nil:
 		var backup map[string]any
 		if err := json.Unmarshal(data, &backup); err != nil {
-			logger.Infof("restoreCursorUserInfo: 备份解析失败，按清空处理 err=%v", err)
+			if requireBackup {
+				return nil
+			}
+			logger.Infof("restoreCursorUserInfo: 备份解析失败，未读取到可恢复的登录记录")
 			removes = append(removes, cursorAuthInjectedKeys...)
 			break
+		}
+		if requireBackup {
+			access, refresh, _ := ReadCursorAuthBackupValues(backup)
+			if access == "" || access == expectedToken || refresh == expectedToken {
+				return nil
+			}
 		}
 		for _, key := range cursorAuthBackupKeys {
 			raw, ok := backup[key]
 			if !ok {
+				if requireBackup {
+					removes = append(removes, key)
+				}
 				continue
 			}
 			if text, ok := raw.(string); ok && strings.TrimSpace(text) != "" {
@@ -613,7 +659,10 @@ func RestoreCursorUserInfo() error {
 			"cursorAuth/stripeSubscriptionStatus",
 		)
 	case errors.Is(err, os.ErrNotExist):
-		logger.Infof("restoreCursorUserInfo: 无备份，清空全部 cursorAuth 键 path=%s", stateDBPath)
+		if requireBackup {
+			return nil
+		}
+		logger.Infof("restoreCursorUserInfo: 未找到登录备份")
 		removes = append(removes, cursorAuthInjectedKeys...)
 	default:
 		return err
@@ -622,10 +671,9 @@ func RestoreCursorUserInfo() error {
 	if len(values) == 0 && len(removes) == 0 {
 		return nil
 	}
-	if err := restoreCursorAuthStateDB(stateDBPath, values, removes); err != nil {
+	if err := restoreCursorAuthStateDBIfOwned(stateDBPath, values, removes, expectedToken); err != nil {
 		return fmt.Errorf("恢复 Cursor 状态库失败 path=%s: %w", stateDBPath, err)
 	}
-	logger.Infof("restoreCursorUserInfo done path=%s restored=%d removed=%d", stateDBPath, len(values), len(removes))
 	return nil
 }
 

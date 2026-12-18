@@ -91,8 +91,14 @@ type StreamRequest struct {
 	ThinkingEffort string
 	// ConfiguredThinkingEffortMaximum 表示渠道允许的最高思考强度。
 	ConfiguredThinkingEffortMaximum string
-	// MaxMode 表示是否使用模型最大上下文窗口（true=目录最大值, false=配置值）。
+	// MaxMode requests the largest available window but never relaxes a known limit.
 	MaxMode bool
+	// RequestedContextWindowTokens preserves this turn's original user selection; zero is unspecified.
+	RequestedContextWindowTokens int
+	// ContextWindowTokens is the hard ceiling used by the forwarder to compile this request; zero supports legacy callers.
+	ContextWindowTokens int
+	// OutputSafetyTokens 大于零时，允许按发送前的输入估算收紧动态输出上限，并保留指定余量。
+	OutputSafetyTokens int
 	// Provider 表示目标 provider 类型，例如 openai 或 anthropic。
 	Provider string
 	// ModelSource 表示请求的凭据和执行来源。账户来源只能交由专用网关处理。
@@ -236,6 +242,8 @@ type ModelEvent struct {
 	ThinkingSignature string
 	// ThinkingSignatureSource 表示思考签名的 provider 语义来源。
 	ThinkingSignatureSource string
+	// ThinkingOpaque 表示本段思考在 provider 侧存在，但没有返回可读文本（如 Anthropic redacted/omitted thinking）。
+	ThinkingOpaque bool
 	// ProviderItemID 保存 provider 原始 output item id，用于 stateless Responses replay。
 	ProviderItemID string
 	// ProviderStatus 保存 provider 原始 output item status，用于 stateless Responses replay。

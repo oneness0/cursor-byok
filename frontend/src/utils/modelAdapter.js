@@ -37,6 +37,33 @@ export {
 const SUPPORTED_MODEL_ADAPTER_TYPES = new Set(["openai", "anthropic", "gemini"]);
 const SUPPORTED_REASONING_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 const SUPPORTED_ANTHROPIC_THINKING_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
+const MAX_CUSTOM_THINKING_EFFORTS = 8;
+// 自定义思考档位 token 约束与后端 modelcontext.NormalizeCustomThinkingEffort 一致。
+const CUSTOM_THINKING_EFFORT_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+// 归一化自定义思考档位列表：仅 openai 渠道保留；逐项小写化并做 token 校验、
+// 去重、剔除标准档位、限量。全部非法时返回空数组。
+export function normalizeCustomThinkingEfforts(values) {
+  const output = [];
+  const seen = new Set();
+  for (const item of Array.isArray(values) ? values : []) {
+    const value = asString(item).trim().toLowerCase();
+    if (!value || SUPPORTED_REASONING_EFFORTS.has(value) || value === "disabled") continue;
+    if (!CUSTOM_THINKING_EFFORT_PATTERN.test(value) || seen.has(value)) continue;
+    seen.add(value);
+    output.push(value);
+    if (output.length >= MAX_CUSTOM_THINKING_EFFORTS) break;
+  }
+  return output;
+}
+
+// 思考档位取值：标准档位直接通过；openai 渠道允许命中自定义档位列表的值作为
+// 默认/上限档位（后端按渠道配置原样透传 reasoning_effort）。
+function resolveReasoningEffortWithCustom(type, effort, customThinkingEfforts) {
+  if (SUPPORTED_REASONING_EFFORTS.has(effort)) return effort;
+  if (type === "openai" && customThinkingEfforts.includes(effort)) return effort;
+  return "medium";
+}
 export const ANTHROPIC_AUTH_MODE_LEGACY_DUAL = "legacy_dual";
 export const ANTHROPIC_AUTH_MODE_AUTO = "auto";
 export const ANTHROPIC_AUTH_MODE_X_API_KEY = "x_api_key";
@@ -61,7 +88,12 @@ export const OPENAI_EXTRA_PARAMS_DEFAULT_JSON = `{
 }`;
 export const EXTRA_PARAMS_DEFAULT_JSON = `{
 }`;
+// 默认自定义头预设：伪装成真实 Claude Code 客户端（claude-cli UA + 官方
+// anthropic-beta 能力声明），与上游 modelDefaults.ts 的 defaultCustomHeaders
+// 保持一致。仅在用户显式开启「自定义 Headers」时生效。
 export const CUSTOM_HEADERS_DEFAULT_JSON = `{
+  "User-Agent": "claude-cli/2.1.177 (external, cli)",
+  "anthropic-beta": "claude-code-20250219,context-1m-2025-08-07,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,context-management-2025-06-27,prompt-caching-scope-2026-01-05,mid-conversation-system-2026-04-07,effort-2025-11-24"
 }`;
 export function normalizeBaseURL(value) {
   const text = asString(value);
@@ -158,6 +190,7 @@ export function createEmptyModelAdapter() {
     tooltipData: "备注",
     modelID: "",
     reasoningEffort: "medium",
+    customThinkingEfforts: [],
     openAIEndpoint: OPENAI_ENDPOINT_RESPONSES,
     openAIRequestGroup: OPENAI_REQUEST_GROUP_RESPONSES,
     openAIExtraParamsEnabled: false,
@@ -195,6 +228,12 @@ export function normalizeModelSource(value) {
 
 export function normalizeModelAdapter(source) {
   const raw = source && typeof source === "object" ? source : {};
+  const configuredContext = asPositiveInteger(
+    raw.contextWindowTokens ?? raw.context_window_tokens ?? raw.maxInputTokens ?? raw.max_input_tokens,
+  );
+  // Recognized metadata is queried separately; normalizing an existing explicit
+  // limit never replaces it, even if its provenance predates capability tracking.
+  const contextWindowTokens = contextWindowTokensForModel(raw.modelID, configuredContext);
   const sourceType = normalizeModelSource(raw.source ?? raw.modelSource ?? raw.model_source);
   const isCursorAccount = sourceType === MODEL_SOURCE_CURSOR_ACCOUNT;
   const normalizedType = asString(raw.type).toLowerCase();
@@ -267,6 +306,10 @@ export function normalizeModelAdapter(source) {
     if (!trimmed || trimmed === primaryApiKey || apiKeysPool.includes(trimmed)) continue;
     apiKeysPool.push(trimmed);
   }
+  // 自定义思考档位：仅 openai 渠道生效（reasoning_effort 原样透传）。
+  const customThinkingEfforts = normalizedType === "openai"
+    ? normalizeCustomThinkingEfforts(raw.customThinkingEfforts ?? raw.custom_thinking_efforts)
+    : [];
   if (isCursorAccount) {
     return {
       ...createEmptyModelAdapter(),
@@ -281,10 +324,7 @@ export function normalizeModelAdapter(source) {
       modelID: asString(raw.modelID),
       customHeadersEnabled: false,
       customHeadersJSON: "",
-      contextWindowTokens: contextWindowTokensForModel(
-        raw.modelID,
-        raw.contextWindowTokens ?? raw.context_window_tokens ?? raw.maxInputTokens ?? raw.max_input_tokens,
-      ),
+      contextWindowTokens,
       maxCompletionTokens: asPositiveInteger(
         raw.maxCompletionTokens ?? raw.max_completion_tokens ?? raw.max_tokens ?? raw.max_token,
       ),
@@ -309,9 +349,8 @@ export function normalizeModelAdapter(source) {
     disabled: asBoolean(raw.disabled),
     tooltipData: asString(raw.tooltipData),
     modelID: asString(raw.modelID),
-    reasoningEffort: SUPPORTED_REASONING_EFFORTS.has(normalizedReasoningEffort)
-      ? normalizedReasoningEffort
-      : "medium",
+    reasoningEffort: resolveReasoningEffortWithCustom(normalizedType, normalizedReasoningEffort, customThinkingEfforts),
+    customThinkingEfforts,
     openAIEndpoint: normalizedType === "openai" ? normalizedOpenAIEndpoint : "",
     openAIRequestGroup: normalizedType === "openai" ? protocolGroup : "",
     openAIExtraParamsEnabled,
@@ -320,10 +359,7 @@ export function normalizeModelAdapter(source) {
     customHeadersJSON,
     anthropicExtraParamsEnabled,
     anthropicExtraParamsJSON,
-    contextWindowTokens: contextWindowTokensForModel(
-      raw.modelID,
-      raw.contextWindowTokens ?? raw.context_window_tokens ?? raw.maxInputTokens ?? raw.max_input_tokens,
-    ),
+    contextWindowTokens,
     maxCompletionTokens: asPositiveInteger(
       raw.maxCompletionTokens ?? raw.max_completion_tokens ?? raw.max_tokens ?? raw.max_token,
     ),
@@ -338,6 +374,10 @@ export function normalizeModelAdapter(source) {
     anthropicAuthMode,
     thinkingBudgetTokens: asPositiveInteger(
       raw.thinkingBudgetTokens ?? raw.thinking_budget_tokens,
+    ),
+    // 单密钥并发上限（0 = 不限制）：防止并发子代理把单把密钥打爆触发上游限流
+    maxConcurrencyPerKey: asPositiveInteger(
+      raw.maxConcurrencyPerKey ?? raw.max_concurrency_per_key,
     ),
     pricing: normalizePricing(raw.pricing),
     fastMode: normalizedType === "openai" ? asBoolean(raw.fastMode ?? raw.fast_mode) : false,
@@ -466,8 +506,10 @@ export function validateModelAdapters(source) {
     if (!adapter.protocolGroup) {
       return `${prefix} 的协议分组与模型类型不匹配`;
     }
-    if ((adapter.type === "openai" || adapter.type === "gemini") && !SUPPORTED_REASONING_EFFORTS.has(adapter.reasoningEffort)) {
-      return `${prefix} 的推理强度仅支持 low、medium、high、xhigh、max`;
+    if ((adapter.type === "openai" || adapter.type === "gemini")
+      && !SUPPORTED_REASONING_EFFORTS.has(adapter.reasoningEffort)
+      && !(adapter.type === "openai" && normalizeCustomThinkingEfforts(adapter.customThinkingEfforts).includes(adapter.reasoningEffort))) {
+      return `${prefix} 的思考档位仅支持 low、medium、high、xhigh、max 或自定义档位内的值`;
     }
     if (adapter.type === "openai" && !isValidOpenAIEndpoint(adapter.openAIEndpoint)) {
       return `${prefix} 的 OpenAI 端点仅支持 /v1/responses、/v1/chat/completions 或以 / 开头的自定义路径`;

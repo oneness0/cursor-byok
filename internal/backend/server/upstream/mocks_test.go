@@ -56,7 +56,7 @@ func TestBuildAvailableModelMetadataUsesDisplayNameAndFastCapability(t *testing.
 	if !ok || len(parameterDefs) < 2 {
 		t.Fatalf("parameter definitions: got %#v, want effort and fast", fast["parameterDefinitions"])
 	}
-	if parameterDefs[0]["id"] != "effort" || parameterDefs[0]["name"] != "Effort" {
+	if parameterDefs[0]["id"] != "reasoning" || parameterDefs[0]["name"] != "Effort" {
 		t.Fatalf("effort parameter: got %#v", parameterDefs[0])
 	}
 	if _, exists := findModelParameterDefinition(fast, "fast"); !exists {
@@ -308,7 +308,7 @@ type fakeSystemSettingService struct {
 	adapters []legacyruntime.ModelAdapterConfig
 }
 
-func (f *fakeSystemSettingService) ResolveModelAdapters(context.Context) ([]legacyruntime.ModelAdapterConfig, error) {
+func (f *fakeSystemSettingService) ResolveModelAdapters(context.Context, bool) ([]legacyruntime.ModelAdapterConfig, error) {
 	return f.adapters, nil
 }
 
@@ -545,7 +545,7 @@ func TestAvailableModelsPayloadUsesCompactEffortPickerContract(t *testing.T) {
 				VariantsWillBeShownInExplodedList: boolPtr(false),
 			},
 			wantCompact:     true,
-			wantParameterID: "effort",
+			wantParameterID: "reasoning",
 		},
 		{
 			name: "explicit exploded request preserves effort-specific variants",
@@ -553,7 +553,7 @@ func TestAvailableModelsPayloadUsesCompactEffortPickerContract(t *testing.T) {
 				UseModelParameters:                boolPtr(true),
 				VariantsWillBeShownInExplodedList: boolPtr(true),
 			},
-			wantParameterID:      "effort",
+			wantParameterID:      "reasoning",
 			wantVariantCountMore: true,
 		},
 		{
@@ -603,19 +603,19 @@ func TestAvailableModelsPayloadUsesCompactEffortPickerContract(t *testing.T) {
 			}
 			variants := entry["variants"].([]map[string]any)
 			if tc.wantCompact {
-				if len(variants) != 4 {
-					t.Fatalf("compact variants: got %#v, want one per effort value", variants)
+				if len(variants) != 5*6*2 {
+					t.Fatalf("compact variants: got %d, want effort × context × fast", len(variants))
 				}
 				seenEfforts := make(map[string]bool, len(variants))
 				for _, variant := range variants {
 					parameters := modelVariantParameters(variant)
-					effort := parameters["effort"]
+					effort := parameters["reasoning"]
 					displayName, _ := variant["displayName"].(string)
-					if !strings.Contains(displayName, "GPT-5.6 Sol") || !strings.Contains(displayName, thinkingEffortDisplayName(effort)) || variant["displayNameOutsidePicker"] != displayName {
+					if !strings.Contains(displayName, "GPT-5.6 Sol") || !strings.Contains(displayName, legacyruntime.ThinkingEffortDisplayName(effort)) || variant["displayNameOutsidePicker"] != displayName {
 						t.Fatalf("compact display names: %#v", variant)
 					}
 					seenEfforts[effort] = true
-					if parameters["context"] != "272000" || parameters["fast"] != "false" {
+					if parameters["context"] == "" || (parameters["fast"] != "false" && parameters["fast"] != "true") {
 						t.Fatalf("compact variant parameters: got %#v", parameters)
 					}
 				}
@@ -624,6 +624,7 @@ func TestAvailableModelsPayloadUsesCompactEffortPickerContract(t *testing.T) {
 					"medium": true,
 					"high":   true,
 					"xhigh":  true,
+					"max":    true,
 				}) {
 					t.Fatalf("compact effort values: got %#v", seenEfforts)
 				}
@@ -650,6 +651,7 @@ func assertCompactEffortParameterLabels(t *testing.T, definition map[string]any)
 		"medium": "Medium",
 		"high":   "High",
 		"xhigh":  "Extra High",
+		"max":    "Max",
 	}) {
 		t.Fatalf("compact effort labels: got %#v", labels)
 	}
@@ -944,6 +946,69 @@ func TestFormatTokenCount(t *testing.T) {
 	for _, tc := range cases {
 		if got := formatTokenCount(tc.in); got != tc.want {
 			t.Fatalf("formatTokenCount(%d): got %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+// 自定义思考档位必须完整出现在 AvailableModels：compact 参数下拉保留 max 与
+// 自定义档位（仅去 disabled），渠道默认档位为自定义值时 tagline 原样展示。
+func TestAvailableModelsPayloadAdvertisesCustomThinkingEfforts(t *testing.T) {
+	adapters := []legacyruntime.ModelAdapterConfig{{
+		ID:                    "channel-custom",
+		DisplayName:           "Vendor Reason",
+		ModelID:               "vendor-model",
+		Type:                  "openai",
+		ReasoningEffort:       "adaptive",
+		CustomThinkingEfforts: []string{"adaptive", "deep-think"},
+		ContextWindowTokens:   128000,
+	}}
+
+	request, err := proto.Marshal(&aiserverv1.AvailableModelsRequest{
+		UseModelParameters:                boolPtr(true),
+		VariantsWillBeShownInExplodedList: boolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	reqCtx := newRequestContextWithAdapters(adapters)
+	reqCtx.RequestBody = request
+	payload, err := AvailableModelsMockBuilder(reqCtx)
+	if err != nil {
+		t.Fatalf("builder: %v", err)
+	}
+	entry := payload["models"].([]map[string]any)[0]
+
+	definition, exists := findModelParameterDefinition(entry, "reasoning")
+	if !exists {
+		t.Fatalf("effort definition missing: %#v", entry["parameterDefinitions"])
+	}
+	parameterType := definition["parameterType"].(map[string]any)
+	values := parameterType["enumParameter"].(map[string]any)["values"].([]map[string]any)
+	got := make([]string, 0, len(values))
+	for _, value := range values {
+		got = append(got, value["value"].(string))
+	}
+	// compact 模式：disabled 去除，max 与自定义档位保留且有序（自定义在 max 前）。
+	want := []string{"low", "medium", "high", "xhigh", "adaptive", "deep-think", "max"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("compact effort values: got %v, want %v", got, want)
+	}
+	if entry["tagline"] != "adaptive" {
+		t.Fatalf("tagline should follow custom default effort: got %v", entry["tagline"])
+	}
+
+	variants := entry["variants"].([]map[string]any)
+	if len(variants) != len(want)*3 {
+		t.Fatalf("compact variants: got %d, want %d", len(variants), len(want)*3)
+	}
+	for _, variant := range variants {
+		parameters := modelVariantParameters(variant)
+		effort := parameters["reasoning"]
+		displayName, _ := variant["displayName"].(string)
+		if effort == "adaptive" || effort == "deep-think" {
+			if !strings.Contains(displayName, effort) {
+				t.Fatalf("custom variant display name %q must contain effort %q", displayName, effort)
+			}
 		}
 	}
 }

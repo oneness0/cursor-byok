@@ -20,6 +20,9 @@ import (
 func (adapter *OpenAIAdapter) streamChatCompletions(ctx context.Context, req StreamRequest, baseURL string, apiKey string, modelID string, promptCacheKeyMaximumLength int, manualPromptCacheKey bool, sink func(ModelEvent) error) error {
 	startedAt := time.Now().UTC()
 	finishedAt := time.Time{}
+	if err := validateContextOverride(req.RequestBodyOverride); err != nil {
+		return err
+	}
 	overrideBody := cloneRequestBodyOverride(req.RequestBodyOverride)
 	var bodyMap map[string]any
 	if len(overrideBody) == 0 {
@@ -58,6 +61,14 @@ func (adapter *OpenAIAdapter) streamChatCompletions(ctx context.Context, req Str
 		applyOpenAIServiceTier(bodyMap, req)
 	}
 
+	outputField := classifyProviderCompatibility(baseURL, modelID).MaxTokensField
+	if outputField == "" {
+		outputField = "max_tokens"
+	}
+	if err := validateProviderContextBudget(req, modelID, bodyMap, outputField, "max_tokens", "max_completion_tokens"); err != nil {
+		recordLLMSummaryArtifact(req, buildLLMSummaryPayload(req, "openai", modelID, startedAt, time.Time{}, time.Now().UTC(), "", 0, 0, 0, 0, err))
+		return err
+	}
 	requestURL := OpenAIEndpointURL(baseURL, req.OpenAIEndpoint)
 	recordLLMRequestArtifact(req, "openai", modelID, "POST", requestURL, bodyMap)
 
@@ -102,7 +113,7 @@ func (adapter *OpenAIAdapter) streamChatCompletions(ctx context.Context, req Str
 		Index    int    `json:"index"`
 		ID       string `json:"id"`
 		Function struct {
-			Name      string `json:"name"`
+			Name string `json:"name"`
 			// 部分供应商（如 MiniMax）把 arguments 按 JSON 对象下发而非字符串，
 			// 这里用 RawMessage 接住双态，延迟到分片处理时再判定。
 			Arguments json.RawMessage `json:"arguments"`
@@ -123,6 +134,12 @@ func (adapter *OpenAIAdapter) streamChatCompletions(ctx context.Context, req Str
 				Reasoning        json.RawMessage       `json:"reasoning"`
 				ReasoningDetails json.RawMessage       `json:"reasoning_details"`
 				ToolCalls        []openAIToolCallDelta `json:"tool_calls"`
+				// Gemini OpenAI 兼容流把思考摘要放在普通 content 中，仅以 extra_content.google.thought 标记。
+				ExtraContent *struct {
+					Google *struct {
+						Thought bool `json:"thought"`
+					} `json:"google"`
+				} `json:"extra_content,omitempty"`
 			} `json:"delta"`
 
 			FinishReason *string `json:"finish_reason"`
@@ -456,13 +473,12 @@ func (adapter *OpenAIAdapter) streamChatCompletions(ctx context.Context, req Str
 	chunkReadTimeout := providerStreamChunkTimeout(req.ProviderStreamIdleTimeout)
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), openAIStreamMaxTokenSize)
+	// 每流一个复用 timer：见 newStreamChunkDeadline（替代逐行 AfterFunc 的分配）。
+	armChunkReadDeadline, disarmChunkReadDeadline := newStreamChunkDeadline(resp, chunkReadTimeout)
 	for {
-		disarm := func() bool { return false }
-		if d, ok := resetStreamReadDeadline(resp, chunkReadTimeout); ok {
-			disarm = d
-		}
+		armChunkReadDeadline()
 		scanOK := scanner.Scan()
-		chunkTimedOut = chunkTimedOut || disarm()
+		chunkTimedOut = chunkTimedOut || disarmChunkReadDeadline()
 		if !scanOK {
 			break
 		}
@@ -528,6 +544,10 @@ func (adapter *OpenAIAdapter) streamChatCompletions(ctx context.Context, req Str
 		// Kimi K2 系列在思考阶段会把同一片段同时放进 content 与 reasoning_content，
 		// 导致思考内容被当作正常文本重复输出。此处识别这种重复并跳过 content。
 		reasoning := openAIChatDeltaReasoningText(choice.Delta.ReasoningContent, choice.Delta.Reasoning, choice.Delta.ReasoningDetails)
+		if choice.Delta.ExtraContent != nil && choice.Delta.ExtraContent.Google != nil && choice.Delta.ExtraContent.Google.Thought && choice.Delta.Content != "" {
+			reasoning += choice.Delta.Content
+			choice.Delta.Content = ""
+		}
 		if reasoning != "" {
 			if err := emitThinkingDelta(reasoning); err != nil {
 				return fail(err)

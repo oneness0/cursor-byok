@@ -3,10 +3,9 @@ package execbridge
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"time"
-
-	"google.golang.org/protobuf/proto"
 
 	"cursor/gen/agentv1"
 	runtimecore "cursor/internal/backend/agent/core"
@@ -29,10 +28,15 @@ func decodeShellArgs(raw []byte) (shellResultArgs, error) {
 		return result, fmt.Errorf("Shell command is required")
 	}
 	result.RequestedSandboxPolicy = decodeShellRequestedSandboxPolicy(args)
-	if blockUntilMS, found, err := runtimecore.ReadFloat64Arg(args, "block_until_ms", "blockUntilMS"); err != nil {
+	// block_until_ms 必须是整数值毫秒数（参照上游 9cb16e11）：浮点数/超范围一律
+	// 协议错误而不是静默截断，避免 int32 proto timeout 溢出回绕。
+	if blockUntilMS, found, err := runtimecore.ReadInt64Arg(args, "block_until_ms", "blockUntilMS"); err != nil {
 		return result, err
 	} else if found {
-		result.BlockUntilMS = blockUntilMS
+		if blockUntilMS < 0 || blockUntilMS > math.MaxInt32 {
+			return result, fmt.Errorf("Shell block_until_ms is out of range")
+		}
+		result.BlockUntilMS = float64(blockUntilMS)
 		result.BlockUntilMSSet = true
 	}
 	notifyOnOutput, err := decodeShellOutputNotificationArgs(args)
@@ -153,15 +157,6 @@ func (bridge *Bridge) openShell(toolCall runtimecore.ToolInvocation) (*agentv1.A
 	}
 	messageID := bridge.nextID()
 	execID := fmt.Sprintf("exec-shell-%d", time.Now().UnixNano())
-	// 新版协议 output_notification 字段是原始 bytes（客户端按 ShellOutputNotificationConfig
-	// proto 反序列化）；旧协议是结构化 message。构造时统一 proto.Marshal 成 bytes。
-	var outputNotification []byte
-	if config := buildShellOutputNotificationConfig(args.NotifyOnOutput); config != nil {
-		outputNotification, err = proto.Marshal(config)
-		if err != nil {
-			return nil, runtimecore.PendingExec{}, fmt.Errorf("marshal shell output notification failed: %w", err)
-		}
-	}
 	serverMessage := &agentv1.AgentServerMessage{
 		Message: &agentv1.AgentServerMessage_ExecServerMessage{
 			ExecServerMessage: &agentv1.ExecServerMessage{
@@ -179,7 +174,7 @@ func (bridge *Bridge) openShell(toolCall runtimecore.ToolInvocation) (*agentv1.A
 						TimeoutBehavior:          agentv1.TimeoutBehavior_TIMEOUT_BEHAVIOR_BACKGROUND,
 						HardTimeout:              int32Ptr(86400000),
 						Description:              stringPtr(args.Description),
-						OutputNotification:       outputNotification,
+						OutputNotification:       buildShellOutputNotificationConfig(args.NotifyOnOutput),
 						RequestedSandboxPolicy:   args.RequestedSandboxPolicy,
 					},
 				},

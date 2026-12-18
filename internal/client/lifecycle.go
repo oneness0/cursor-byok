@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"cursor/internal/cursor"
@@ -30,6 +33,8 @@ type ProxyState struct {
 	ProxyListenAddr string `json:"proxyListenAddr"`
 	// ProxyRunning 表示 MITM 代理是否已启动。
 	ProxyRunning bool `json:"proxyRunning"`
+	// GrokBuildDetected 让首页使用当前客户端的名称，不把本机检测结果写入可同步的用户配置。
+	GrokBuildDetected bool `json:"grokBuildDetected"`
 	// CursorSettingsApplied 表示宿主代理设置是否已注入。
 	CursorSettingsApplied bool `json:"cursorSettingsApplied"`
 	// NetProxySource 表示当前出站网络代理来源：system/env/direct。
@@ -66,7 +71,15 @@ func (s *ProxyService) StartProxy() (ProxyState, error) {
 	}
 
 	logger.Infof("start service requested config_path=%s logs_root=%s", s.configPath, s.logsRoot)
+	var rollback startupRollback
 	fail := func(step string, err error) (ProxyState, error) {
+		var op *net.OpError
+		// Windows 的 Winsock 使用 WSAEADDRINUSE，不能按系统语言匹配报错文本。
+		if errors.As(err, &op) && op.Op == "listen" && op.Addr != nil &&
+			(errors.Is(err, syscall.EADDRINUSE) || runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(10048))) {
+			err = &listenConflict{addr: op.Addr.String(), cause: err}
+		}
+		err = errors.Join(err, rollback.run())
 		logger.Errorf("start service failed step=%s err=%v", step, err)
 		s.setLastError(err)
 		s.emitState()
@@ -83,11 +96,16 @@ func (s *ProxyService) StartProxy() (ProxyState, error) {
 	if caIncomplete {
 		return fail("ca_incomplete", errors.New("本地 CA 异常，本地代理不可用，请在首页执行「一键修复」后重启应用"))
 	}
+	if err := cursor.ValidateUserSettings(); err != nil {
+		return fail("validate_cursor_settings", err)
+	}
 	if err := s.ensureBackendHost(); err != nil {
 		return fail("ensure_backend_host", err)
 	}
 	logPhase("backend-host-ready")
 	if !s.backendHost.IsRunning() {
+		host := s.backendHost
+		rollback.add("backend", host.Stop)
 		logger.Infof("starting embedded backend listen_addr=%s", s.backendHost.ListenAddr())
 		if err := s.backendHost.Start(); err != nil {
 			return fail("start_backend", err)
@@ -108,15 +126,23 @@ func (s *ProxyService) StartProxy() (ProxyState, error) {
 	}
 	logPhase("proxy-ensure")
 
-	// 启动时注入账号信息
-	if err := cursor.InjectCursorUserInfo(localruntime.InjectAccountEmail, localruntime.InjectAuthToken); err != nil {
-		logger.Errorf("injectCursorUserInfo failed: %v", err)
-		// 不阻断启动，仅记录日志
+	s.mu.RLock()
+	settingsWereApplied := s.cursorSettingsApplied
+	s.mu.RUnlock()
+	// Grok Build 的独立 Agent 与编辑器共用原生账号，不能用旧版的本地账号覆盖。
+	nativeLogin := cursor.HasGrokBuildProfile() || cfg.Routing.GrokBuildProfile == "local"
+	if !settingsWereApplied && !nativeLogin {
+		if err := cursor.InjectCursorUserInfo(localruntime.InjectAccountEmail, localruntime.InjectAuthToken); err != nil {
+			return fail("inject_cursor_user_info", err)
+		}
+		rollback.add("Cursor 登录态", func(context.Context) error {
+			return cursor.RestoreInjectedCursorUserInfo(localruntime.InjectAuthToken)
+		})
 	}
 
 	// 自动拉取 Cursor 客户端已登录的官方账号（注入前已备份到 cursor-auth-backup.json），
 	// 免去用户在助手界面重复 PKCE 登录；插件市场/Skills/MCP registry 等控制面请求即可直接用。
-	if s.cursorAccount != nil {
+	if !nativeLogin && s.cursorAccount != nil {
 		imported, importErr := s.cursorAccount.ImportFromCursorBackup(cursor.CursorAuthBackupPath())
 		if importErr != nil {
 			logger.Errorf("importCursorAccountFromBackup failed: %v", importErr)
@@ -126,6 +152,8 @@ func (s *ProxyService) StartProxy() (ProxyState, error) {
 	}
 
 	if s.proxy != nil && !s.proxy.IsRunning() {
+		proxy := s.proxy
+		rollback.add("MITM 代理", proxy.Stop)
 		logger.Infof("starting mitm proxy listen_addr=%s", s.proxy.Snapshot().ListenAddr)
 		if err := s.proxy.Start(); err != nil {
 			return fail("start_mitm_proxy", err)
@@ -134,18 +162,8 @@ func (s *ProxyService) StartProxy() (ProxyState, error) {
 	logPhase("mitm-started")
 
 	logPhase("apply-cursor-settings")
-	if err := s.ApplyCursorSettings(); err != nil {
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer stopCancel()
-		if s.proxy != nil {
-			_ = s.proxy.Stop(stopCtx)
-		}
-		_ = s.backendHost.Stop(stopCtx)
-		startErr := fmt.Errorf("服务已启动，但注入 Cursor 配置失败: %w", err)
-		logger.Errorf("start service failed step=apply_cursor_settings err=%v", startErr)
-		s.setLastError(startErr)
-		s.emitState()
-		return s.GetState(), startErr
+	if err := s.applyCursorSettingsLocked(); err != nil {
+		return fail("apply_cursor_settings", fmt.Errorf("服务已启动，但注入 Cursor 配置失败: %w", err))
 	}
 
 	s.setLastError(nil)
@@ -179,20 +197,24 @@ func (s *ProxyService) StopProxy() (ProxyState, error) {
 	// 原先先清代理再关 backend，会在 stop_backend 卡住时让 Cursor 立刻变成 unauthenticated。
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
+	var stopErr error
 	if s.backendHost != nil {
 		logger.Infof("stopping embedded backend listen_addr=%s", s.backendHost.ListenAddr())
 		if err := s.backendHost.Stop(ctx); err != nil && !errors.Is(err, context.Canceled) {
-			return fail("stop_backend", err)
+			stopErr = errors.Join(stopErr, fmt.Errorf("stop backend: %w", err))
 		}
 	}
 	if s.proxy != nil && s.proxy.IsRunning() {
 		logger.Infof("stopping mitm proxy listen_addr=%s", s.proxy.Snapshot().ListenAddr)
 		if err := s.proxy.Stop(ctx); err != nil {
-			return fail("stop_mitm_proxy", err)
+			stopErr = errors.Join(stopErr, fmt.Errorf("stop mitm proxy: %w", err))
 		}
 	}
-	if err := s.ClearCursorSettings(); err != nil {
-		return fail("clear_cursor_settings", err)
+	if err := s.clearCursorSettingsLocked(); err != nil {
+		stopErr = errors.Join(stopErr, fmt.Errorf("clear cursor settings: %w", err))
+	}
+	if stopErr != nil {
+		return fail("stop_and_restore", stopErr)
 	}
 
 	s.setLastError(nil)
@@ -233,6 +255,7 @@ func (s *ProxyService) GetState() ProxyState {
 		BackendRunning:        backendRunning,
 		ProxyListenAddr:       proxySnap.ListenAddr,
 		ProxyRunning:          proxySnap.Running,
+		GrokBuildDetected:     cursor.HasGrokBuildProfile(),
 		CursorSettingsApplied: cursorSettingsApplied,
 		NetProxySource:        netProxy.Source,
 		NetProxyActive:        netProxy.Active,
@@ -247,6 +270,17 @@ func (s *ProxyService) GetState() ProxyState {
 		CAError:               caError,
 	}
 }
+
+type listenConflict struct {
+	addr  string
+	cause error
+}
+
+func (e *listenConflict) Error() string {
+	return fmt.Sprintf("本地监听地址 %s 已被占用。请检查系统托盘，退出重复运行的助手或释放该端口后重试。", e.addr)
+}
+
+func (e *listenConflict) Unwrap() error { return e.cause }
 
 // ClearLastError 用于处理与 ClearLastError 相关的逻辑。
 func (s *ProxyService) ClearLastError() ProxyState {
@@ -294,6 +328,8 @@ func (s *ProxyService) emitState() {
 
 // ShutdownForQuit 用于处理与 ShutdownForQuit 相关的逻辑。
 func (s *ProxyService) ShutdownForQuit() {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	var finalErr error
@@ -309,7 +345,7 @@ func (s *ProxyService) ShutdownForQuit() {
 			finalErr = errors.Join(finalErr, err)
 		}
 	}
-	if err := s.ClearCursorSettings(); err != nil {
+	if err := s.clearCursorSettingsLocked(); err != nil {
 		finalErr = errors.Join(finalErr, err)
 	}
 	if finalErr != nil {

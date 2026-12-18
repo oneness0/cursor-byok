@@ -70,10 +70,16 @@ type ModelAdapterConfig struct {
 	APIKey        string `json:"apiKey" yaml:"apiKey"`
 	// APIKeys 是同渠道的备用密钥池（不含主 apiKey）：请求时按渠道维度轮换使用，
 	// 每把密钥是独立的冷却单元——单把限流/失效只冷却该密钥，不拖垮整个模型。
-	APIKeys                     []string `json:"apiKeys,omitempty" yaml:"apiKeys,omitempty"`
-	TooltipData                 string   `json:"tooltipData" yaml:"tooltipData"`
-	ModelID                     string   `json:"modelID" yaml:"modelID"`
-	ReasoningEffort             string   `json:"reasoningEffort" yaml:"reasoningEffort"`
+	APIKeys         []string `json:"apiKeys,omitempty" yaml:"apiKeys,omitempty"`
+	TooltipData     string   `json:"tooltipData" yaml:"tooltipData"`
+	ModelID         string   `json:"modelID" yaml:"modelID"`
+	ReasoningEffort string   `json:"reasoningEffort" yaml:"reasoningEffort"`
+	// CustomThinkingEfforts 是该渠道额外接受的自定义思考档位（厂商原生枚举值，
+	// 如 none、adaptive）。档位会出现在 Cursor 的 Effort 下拉与变体列表中，运行时
+	// 命中即原样透传给上游 reasoning_effort / thinking 配置；reasoningEffort 也可
+	// 直接选中自定义档位作为默认/上限。仅 openai/gemini 渠道生效；anthropic 协议
+	// effort 枚举固定，忽略该字段。
+	CustomThinkingEfforts       []string `json:"customThinkingEfforts,omitempty" yaml:"customThinkingEfforts,omitempty"`
 	OpenAIEndpoint              string   `json:"openAIEndpoint" yaml:"openAIEndpoint"`
 	OpenAIRequestGroup          string   `json:"openAIRequestGroup,omitempty" yaml:"openAIRequestGroup,omitempty"`
 	OpenAIExtraParamsEnabled    bool     `json:"openAIExtraParamsEnabled" yaml:"openAIExtraParamsEnabled"`
@@ -121,14 +127,27 @@ type ModelAdapterConfig struct {
 	// 工具目录注入系统提示，模型以 <tool_call> 文本块发起调用）。仅 OpenAI
 	// chat completions 路径实现；空值等价 native。
 	ToolCallMode string `json:"toolCallMode,omitempty" yaml:"toolCallMode,omitempty"`
+	// MaxConcurrencyPerKey 是单把密钥（含主密钥与备用池密钥）的在途请求流上限。
+	// 0（默认）= 不限制；正数时超出上限的请求进入本地 FIFO 排队（最长等待 30s），
+	// 排队超时按「忙」跳过该渠道换下一个候选，不计冷却不退避。防止并发子代理
+	// 把单把密钥打爆触发上游限流。
+	MaxConcurrencyPerKey int `json:"maxConcurrencyPerKey,omitempty" yaml:"maxConcurrencyPerKey,omitempty"`
 	// Disabled 停用该渠道：不出现在 Cursor 的模型列表，也不参与请求路由。
 	// 由「测试失败自动停用 / 测试成功自动恢复」联动维护，也可在界面手动启停。
 	Disabled bool `json:"disabled,omitempty" yaml:"disabled,omitempty"`
 }
 
 type RoutingConfig struct {
-	Mode   string         `json:"mode" yaml:"mode"`
-	Policy routing.Policy `json:"policy,omitempty" yaml:"policy,omitempty"`
+	Mode                  string         `json:"mode" yaml:"mode"`
+	GrokBuildProfile      string         `json:"grokBuildProfile,omitempty" yaml:"grokBuildProfile,omitempty"`
+	GrokBuildLocalModelID string         `json:"grokBuildLocalModelID,omitempty" yaml:"grokBuildLocalModelID,omitempty"`
+	GrokBuildLocalEffort  string         `json:"grokBuildLocalEffort,omitempty" yaml:"grokBuildLocalEffort,omitempty"`
+	GrokBuildLocalAuto    bool           `json:"grokBuildLocalAuto,omitempty" yaml:"grokBuildLocalAuto,omitempty"`
+	GrokBuildMode         string         `json:"grokBuildMode,omitempty" yaml:"grokBuildMode,omitempty"`
+	GrokBuildModelID      string         `json:"grokBuildModelID,omitempty" yaml:"grokBuildModelID,omitempty"`
+	GrokBuildEffort       string         `json:"grokBuildEffort,omitempty" yaml:"grokBuildEffort,omitempty"`
+	GrokBuildChatPicker   bool           `json:"grokBuildChatPicker,omitempty" yaml:"grokBuildChatPicker,omitempty"`
+	Policy                routing.Policy `json:"policy,omitempty" yaml:"policy,omitempty"`
 }
 
 // ComputerUseConfig 控制 ComputerUse 工具的本地执行后端。
@@ -147,6 +166,13 @@ type HomeMetricsConfig struct {
 type BillingQueryConfig struct {
 	// Enabled 表示是否允许向上游查询余额/计费接口；默认 true。
 	Enabled bool `json:"enabled" yaml:"enabled"`
+}
+
+// ExternalAPIConfig 控制供本机工具调用的 OpenAI/Anthropic 兼容接口。
+// 默认关闭；开启后所有请求必须携带本地 API Key。
+type ExternalAPIConfig struct {
+	Enabled bool   `json:"enabled" yaml:"enabled"`
+	APIKey  string `json:"apiKey,omitempty" yaml:"apiKey,omitempty"`
 }
 
 // LocalResponseCacheConfig 控制本地（进程内）精确匹配 LLM 响应缓存。
@@ -260,6 +286,7 @@ type Config struct {
 	Routing                RoutingConfig                  `json:"routing" yaml:"routing"`
 	HomeMetrics            HomeMetricsConfig              `json:"homeMetrics" yaml:"homeMetrics"`
 	BillingQuery           BillingQueryConfig             `json:"billingQuery" yaml:"billingQuery"`
+	ExternalAPI            ExternalAPIConfig              `json:"externalApi" yaml:"externalApi"`
 	LocalResponseCache     LocalResponseCacheConfig       `json:"localResponseCache" yaml:"localResponseCache"`
 	SkillMCPScan           SkillMCPScanConfig             `json:"skillMcpScan" yaml:"skillMcpScan"`
 	MCPTrustGrants         []runtimeconfig.MCPTrustRecord `json:"mcpTrustGrants,omitempty" yaml:"mcpTrustGrants,omitempty"`
@@ -281,9 +308,12 @@ func DefaultConfig() Config {
 		ProxyListenAddr:                 DefaultProxyListenAddr,
 		ModelAdapters:                   []ModelAdapterConfig{},
 		BillingQuery:                    BillingQueryConfig{Enabled: DefaultBillingQueryEnabled},
+		ExternalAPI:                     ExternalAPIConfig{},
 		Routing: RoutingConfig{
-			Mode:   DefaultRoutingMode,
-			Policy: routing.DefaultPolicy(),
+			Mode:             DefaultRoutingMode,
+			GrokBuildProfile: "account",
+			GrokBuildMode:    "native",
+			Policy:           routing.DefaultPolicy(),
 		},
 		SkillMCPScan: SkillMCPScanConfig{
 			Enabled: DefaultSkillMCPScanEnabled,
@@ -332,12 +362,38 @@ func NormalizeConfig(input Config) (Config, error) {
 	output.ProxyListenAddr = proxyListenAddr
 	output.HomeMetrics.IncludeCacheWriteInHitRate = input.HomeMetrics.IncludeCacheWriteInHitRate
 	output.BillingQuery = input.BillingQuery
+	output.ExternalAPI = normalizeExternalAPIConfig(input.ExternalAPI)
+	if output.ExternalAPI.Enabled && output.ExternalAPI.APIKey == "" {
+		return Config{}, fmt.Errorf("外部 API 启用时 apiKey 不能为空")
+	}
 	output.LocalResponseCache = normalizeLocalResponseCache(input.LocalResponseCache)
 	output.MirrorCapture = input.MirrorCapture
 	output.SkillMCPScan = input.SkillMCPScan
 	output.MCPTrustGrants = normalizeMCPTrustGrants(input.MCPTrustGrants)
 	output.LastAgentModelHash = strings.TrimSpace(input.LastAgentModelHash)
 	output.Routing.Mode = normalizeRoutingMode(input.Routing.Mode)
+	if strings.EqualFold(strings.TrimSpace(input.Routing.GrokBuildProfile), "local") {
+		output.Routing.GrokBuildProfile = "local"
+	}
+	output.Routing.GrokBuildLocalModelID = strings.TrimSpace(input.Routing.GrokBuildLocalModelID)
+	// 区分从未使用本地资料和明确选择 Auto，避免下次切换时又复制原账号的渠道。
+	if output.Routing.GrokBuildLocalModelID == "" {
+		output.Routing.GrokBuildLocalAuto = input.Routing.GrokBuildLocalAuto || output.Routing.GrokBuildProfile == "local"
+	} else {
+		output.Routing.GrokBuildLocalEffort = strings.TrimSpace(input.Routing.GrokBuildLocalEffort)
+	}
+	output.Routing.GrokBuildModelID = strings.TrimSpace(input.Routing.GrokBuildModelID)
+	if output.Routing.GrokBuildModelID != "" {
+		output.Routing.GrokBuildEffort = strings.TrimSpace(input.Routing.GrokBuildEffort)
+	}
+	output.Routing.GrokBuildChatPicker = input.Routing.GrokBuildChatPicker
+	// 官方配套服务只在用户明确选择后启用。旧配置与未知值维持本地推理。
+	switch mode := strings.ToLower(strings.TrimSpace(input.Routing.GrokBuildMode)); mode {
+	case "connected", "compat":
+		output.Routing.GrokBuildMode = mode
+	default:
+		output.Routing.GrokBuildMode = "native"
+	}
 	if output.Routing.Mode == "" {
 		output.Routing.Mode = DefaultRoutingMode
 	}
@@ -361,6 +417,13 @@ func NormalizeConfig(input Config) (Config, error) {
 		return Config{}, err
 	}
 	return output, nil
+}
+
+func normalizeExternalAPIConfig(input ExternalAPIConfig) ExternalAPIConfig {
+	return ExternalAPIConfig{
+		Enabled: input.Enabled,
+		APIKey:  strings.TrimSpace(input.APIKey),
+	}
 }
 
 func normalizeMCPTrustGrants(input []runtimeconfig.MCPTrustRecord) []runtimeconfig.MCPTrustRecord {
@@ -504,6 +567,18 @@ func NormalizeModelAdapterConfigs(input []ModelAdapterConfig) ([]ModelAdapterCon
 			return nil, err
 		}
 		nextType := normalizeModelAdapterType(item.Type)
+		// 自定义思考档位仅对 openai 兼容渠道有意义（reasoning_effort 原样透传）；
+		// gemini 的档位映射为固定 thinkingBudget、anthropic 的 adaptive effort 枚举
+		// 由协议固定，两者的该配置一并忽略。
+		customThinkingEfforts := modelcontext.NormalizeCustomThinkingEfforts(item.CustomThinkingEfforts)
+		if nextType != "openai" {
+			customThinkingEfforts = nil
+		}
+		if nextType == "openai" {
+			if invalid := modelcontext.FirstInvalidCustomThinkingEffort(item.CustomThinkingEfforts); invalid != "" {
+				return nil, i18n.NewError("error.model_adapter.custom_thinking_efforts_invalid", i18n.CodeInvalidModelAdapter, fmt.Sprintf("模型适配器自定义思考档位 %q 非法：仅支持字母数字开头、可含 - 与 _ 的 1~32 位标识符，且不能与标准档位同名", invalid))
+			}
+		}
 		protocolMode := modelchannel.NormalizeProtocolMode(item.ProtocolMode)
 		protocolGroup := modelchannel.ResolveProtocolGroup(protocolMode, nextType, item.ModelID, baseURL, item.OpenAIEndpoint, firstNonEmptyProtocolGroup(item.ProtocolGroup, item.OpenAIRequestGroup))
 		openAIEndpoint := modelchannel.NormalizeOpenAIEndpoint(nextType, item.OpenAIEndpoint)
@@ -525,7 +600,8 @@ func NormalizeModelAdapterConfigs(input []ModelAdapterConfig) ([]ModelAdapterCon
 			APIKeys:                   normalizeAPIKeyPool(item.APIKeys, strings.TrimSpace(item.APIKey)),
 			TooltipData:               strings.TrimSpace(item.TooltipData),
 			ModelID:                   strings.TrimSpace(item.ModelID),
-			ReasoningEffort:           normalizeReasoningEffort(item.ReasoningEffort),
+			ReasoningEffort:           normalizeReasoningEffortWithCustom(item.ReasoningEffort, customThinkingEfforts),
+			CustomThinkingEfforts:     customThinkingEfforts,
 			OpenAIEndpoint:            openAIEndpoint,
 			OpenAIRequestGroup:        modelchannel.NormalizeOpenAIRequestGroup(nextType, openAIEndpoint, protocolGroup),
 			ContextWindowTokens:       modelcontext.Resolve(item.ModelID, normalizeMaxCompletionTokens(item.ContextWindowTokens)),
@@ -541,6 +617,7 @@ func NormalizeModelAdapterConfigs(input []ModelAdapterConfig) ([]ModelAdapterCon
 			BalanceQueryField:         strings.TrimSpace(item.BalanceQueryField),
 			BalanceQueryHeaders:       item.BalanceQueryHeaders,
 			ToolCallMode:              normalizeToolCallMode(item.ToolCallMode),
+			MaxConcurrencyPerKey:      normalizeMaxConcurrencyPerKey(item.MaxConcurrencyPerKey),
 			BalanceProfile:            strings.ToLower(strings.TrimSpace(item.BalanceProfile)),
 			BalanceAccessToken:        strings.TrimSpace(item.BalanceAccessToken),
 			BalanceUserID:             strings.TrimSpace(item.BalanceUserID),
@@ -574,7 +651,7 @@ func NormalizeModelAdapterConfigs(input []ModelAdapterConfig) ([]ModelAdapterCon
 		case next.ProtocolGroup == "":
 			return nil, i18n.NewError("error.model_adapter.protocol_group_invalid", i18n.CodeInvalidModelAdapter, "模型适配器 protocolGroup 与 provider 不匹配")
 		case next.Type == "openai" && next.ReasoningEffort == "":
-			return nil, i18n.NewError("error.model_adapter.reasoning_effort_invalid", i18n.CodeInvalidModelAdapter, "模型适配器 reasoningEffort 仅支持 low、medium、high、xhigh、max")
+			return nil, i18n.NewError("error.model_adapter.reasoning_effort_invalid", i18n.CodeInvalidModelAdapter, "模型适配器 reasoningEffort 仅支持 low、medium、high、xhigh、max 或自定义思考档位（customThinkingEfforts）内的值")
 		case next.Type == "gemini" && next.ReasoningEffort == "":
 			return nil, i18n.NewError("error.model_adapter.reasoning_effort_invalid", i18n.CodeInvalidModelAdapter, "模型适配器 reasoningEffort 仅支持 low、medium、high、xhigh、max")
 		case next.Type == "openai" && next.OpenAIEndpoint == "":
@@ -720,12 +797,21 @@ func modelAdapterConfigDedupeIdentity(adapter ModelAdapterConfig) string {
 		strings.TrimSpace(adapter.AnthropicAuthMode),
 		strconv.FormatBool(adapter.CustomHeadersEnabled),
 		strings.TrimSpace(adapter.ToolCallMode),
+		strconv.Itoa(adapter.MaxConcurrencyPerKey),
 		strings.TrimSpace(adapter.CompatibilityKind),
 		strings.TrimSpace(adapter.CustomHeadersJSON),
 		// 密钥池参与去重：同一连接不同备用密钥组合是不同的渠道配置，
 		// 但不进 StableID，避免增删密钥导致既有渠道 ID 与测试记录漂移。
 		strings.Join(adapter.APIKeys, "\x1f"),
 	}, "\n")
+}
+
+// normalizeMaxConcurrencyPerKey 规范化单密钥并发上限：负数视为不限制（0）。
+func normalizeMaxConcurrencyPerKey(value int) int {
+	if value < 0 {
+		return 0
+	}
+	return value
 }
 
 // normalizeAPIKeyPool 规范化备用密钥池：去空白、去空串、去重（含与主 apiKey 重复项）。
@@ -812,6 +898,16 @@ func normalizeReasoningEffort(value string) string {
 	default:
 		return ""
 	}
+}
+
+// normalizeReasoningEffortWithCustom 在标准档位之外接受渠道自定义思考档位：
+// 值命中 custom 列表时原样（小写）保留，否则回落标准归一化。自定义档位作为
+// reasoningEffort 上限/默认值时不参与档位大小比较，运行时按显式选择透传。
+func normalizeReasoningEffortWithCustom(value string, custom []string) string {
+	if modelcontext.ContainsCustomThinkingEffort(custom, value) {
+		return strings.ToLower(strings.TrimSpace(value))
+	}
+	return normalizeReasoningEffort(value)
 }
 
 func normalizeAnthropicThinkingEffort(value string) string {
